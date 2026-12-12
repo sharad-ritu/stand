@@ -1,0 +1,4 @@
+#!/bin/sh
+# Runs stand with Node 26 even inside a repo that pins an older Node through mise.
+here=$(dirname "$(readlink -f "$0")")
+exec mise exec node@26 -- node --disable-warning=ExperimentalWarning "$here/../src/cli.ts" "$@"
