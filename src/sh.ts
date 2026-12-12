@@ -23,9 +23,11 @@ export function run(
       (err, stdout, stderr) => {
         let code = 0;
         if (err) {
-          const c = (err as NodeJS.ErrnoException).code;
+          const c = err.code;
           code = typeof c === "number" ? c : c === "ENOENT" ? 127 : 1;
-          if (c === "ENOENT") stderr = `${cmd}: command not found`;
+          if (c === "ENOENT") stderr = `${cmd}: command or working directory not found`;
+          else if (err.killed && opts.timeoutMs) stderr = `${cmd} timed out after ${opts.timeoutMs}ms`;
+          else if (!stderr && err.signal) stderr = `${cmd} exited on signal ${err.signal}`;
         }
         resolve({ code, stdout: String(stdout), stderr: String(stderr) });
       },
@@ -34,9 +36,14 @@ export function run(
 }
 
 /** Runs a command attached to this terminal and resolves with its exit code. */
-export function attach(cmd: string, args: string[], cwd?: string): Promise<number> {
+export function attach(
+  cmd: string,
+  args: string[],
+  cwd?: string,
+  stdout: "inherit" | number = "inherit",
+): Promise<number> {
   return new Promise((resolve) => {
-    const child = spawn(cmd, args, { cwd, stdio: "inherit" });
+    const child = spawn(cmd, args, { cwd, stdio: ["inherit", stdout, "inherit"] });
     child.on("error", () => resolve(127));
     child.on("exit", (code, signal) => resolve(code ?? (signal ? 130 : 1)));
   });

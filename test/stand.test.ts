@@ -1,28 +1,18 @@
 // End-to-end tests against throwaway git repos and a real systemd user session.
 // Run with: pnpm test
 import assert from "node:assert/strict";
-import { execFileSync, spawnSync } from "node:child_process";
+import { spawnSync } from "node:child_process";
 import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { after, before, describe, test } from "node:test";
+import { after, before, beforeEach, describe, test } from "node:test";
 
-const CLI = join(import.meta.dirname, "..", "src", "cli.ts");
+import { commands } from "./fixture.ts";
+
 const dir = mkdtempSync(join(tmpdir(), "stand-test-"));
-const configFile = join(dir, "stand.yaml");
-const env = { ...process.env, STAND_CONFIG: configFile, XDG_STATE_HOME: join(dir, "state"), NO_COLOR: "1" };
-
-function stand(args: string[], cwd = dir) {
-  const r = spawnSync(process.execPath, ["--disable-warning=ExperimentalWarning", CLI, ...args], {
-    cwd,
-    env,
-    encoding: "utf8",
-  });
-  return { code: r.status, out: r.stdout + r.stderr };
-}
-const git = (cwd: string, ...args: string[]) =>
-  execFileSync("git", args, { cwd, encoding: "utf8", env: { ...process.env, GIT_AUTHOR_NAME: "t", GIT_AUTHOR_EMAIL: "t@t", GIT_COMMITTER_NAME: "t", GIT_COMMITTER_EMAIL: "t@t" } }).trim();
+const client = `standtest${process.pid}`;
+const { configFile, git, stand } = commands(dir);
 const branchOf = (repo: string) => git(join(dir, "work", repo), "branch", "--show-current");
 
 /** Makes origin/<name>.git with a base branch, plus a clone at work/<name>. */
@@ -40,7 +30,9 @@ function makeRepo(name: string, base: string) {
 function freePort(): Promise<number> {
   return new Promise((resolve) => {
     const s = createServer().listen(0, "127.0.0.1", () => {
-      const port = (s.address() as { port: number }).port;
+      const addr = s.address();
+      assert.ok(addr && typeof addr === "object");
+      const port = addr.port;
       s.close(() => resolve(port));
     });
   });
@@ -58,14 +50,15 @@ before(async () => {
   writeFileSync(
     configFile,
     `clients:
-  standtest:
+  ${client}:
     root: ${join(dir, "work")}
     repos:
       api:
         base: development
         services:
           server: { run: "${server.replace(/"/g, '\\"')}", port: ${port} }
-          crash: { run: "echo boom; exit 3", port: ${port + 1} }
+          slow: { run: "sleep 45", port: ${await freePort()} }
+          crash: { run: "echo boom; exit 3", port: ${await freePort()} }
         up: [server]
       web:
         base: development
@@ -89,13 +82,26 @@ before(async () => {
 });
 
 after(() => {
-  spawnSync("systemctl", ["--user", "stop", "stand-standtest-*"]);
+  spawnSync("systemctl", [
+    "--user",
+    "stop",
+    `stand-${client}-api-server.service`,
+    `stand-${client}-api-crash.service`,
+    `stand-${client}-api-slow.service`,
+  ]);
   rmSync(dir, { recursive: true, force: true });
 });
 
 describe("switch", () => {
+  beforeEach(() => {
+    for (const name of ["api", "web", "app"]) {
+      const repo = join(dir, "work", name);
+      git(repo, "switch", "-q", name === "app" ? "main" : "development");
+      rmSync(join(repo, "dirty.txt"), { force: true });
+    }
+  });
   test("client-wide: local, from origin, and base fallback", () => {
-    const r = stand(["switch", "standtest", "feat/x"]);
+    const r = stand(["switch", client, "feat/x"]);
     assert.equal(r.code, 0, r.out);
     assert.equal(branchOf("api"), "feat/x");
     assert.equal(branchOf("web"), "feat/x");
@@ -106,14 +112,17 @@ describe("switch", () => {
   });
 
   test("status warns only when non-base branches differ", () => {
-    assert.doesNotMatch(stand(["status", "standtest"]).out, /different branches/);
+    git(join(dir, "work", "api"), "switch", "-q", "feat/x");
+    assert.doesNotMatch(stand(["status", client]).out, /different branches/);
     git(join(dir, "work", "web"), "switch", "-qc", "other");
-    assert.match(stand(["status", "standtest"]).out, /different branches: api=feat\/x, web=other/);
+    assert.match(stand(["status", client]).out, /different branches: api=feat\/x, web=other/);
   });
 
   test("refuses everything when one repo has uncommitted changes", () => {
+    git(join(dir, "work", "api"), "switch", "-q", "feat/x");
+    git(join(dir, "work", "web"), "switch", "-qC", "other");
     writeFileSync(join(dir, "work", "web", "dirty.txt"), "x");
-    const r = stand(["switch", "standtest", "--base"]);
+    const r = stand(["switch", client, "--base"]);
     assert.equal(r.code, 1);
     assert.match(r.out, /Nothing switched/);
     assert.match(r.out, /1 uncommitted change on other/);
@@ -121,7 +130,9 @@ describe("switch", () => {
   });
 
   test("--stash stashes and switches", () => {
-    const r = stand(["switch", "standtest", "--base", "--stash"]);
+    git(join(dir, "work", "web"), "switch", "-qC", "other");
+    writeFileSync(join(dir, "work", "web", "dirty.txt"), "x");
+    const r = stand(["switch", client, "--base", "--stash"]);
     assert.equal(r.code, 0, r.out);
     assert.equal(branchOf("api"), "development");
     assert.equal(branchOf("web"), "development");
@@ -129,7 +140,7 @@ describe("switch", () => {
   });
 
   test("a named repo must have the branch", () => {
-    const r = stand(["switch", "standtest", "app", "feat/x"]);
+    const r = stand(["switch", client, "app", "feat/x"]);
     assert.equal(r.code, 1);
     assert.match(r.out, /no branch "feat\/x" here or on origin/);
   });
@@ -142,7 +153,7 @@ describe("switch", () => {
   });
 
   test("unknown repo lists the choices", () => {
-    const r = stand(["switch", "standtest", "nope", "main"]);
+    const r = stand(["switch", client, "nope", "main"]);
     assert.equal(r.code, 2);
     assert.match(r.out, /Choose from: api, web, app, both/);
   });
@@ -150,7 +161,7 @@ describe("switch", () => {
 
 describe("sync", () => {
   test("fast-forwards a clean repo that is behind and leaves diverged ones", () => {
-    stand(["switch", "standtest", "--base"]);
+    stand(["switch", client, "--base"]);
     writeFileSync(join(seedApi, "new.txt"), "1");
     git(seedApi, "add", ".");
     git(seedApi, "commit", "-qm", "upstream work");
@@ -166,7 +177,7 @@ describe("sync", () => {
     git(appWork, "add", ".");
     git(appWork, "commit", "-qm", "local");
 
-    const r = stand(["sync", "standtest"]);
+    const r = stand(["sync", client]);
     assert.equal(r.code, 1, "diverged repo makes sync report a problem");
     assert.match(r.out, /api\s+development: pulled 1 commit/);
     assert.match(r.out, /app\s+main: diverged \(1 ahead, 1 behind\), left alone/);
@@ -174,40 +185,72 @@ describe("sync", () => {
   });
 });
 
-describe("services", () => {
+const hasSystemd = spawnSync("systemctl", ["--user", "show", "--property=Version"]).status === 0;
+describe("services", { skip: !hasSystemd && "requires a systemd user session" }, () => {
+  test("a dry run is read-only and a never-ready unit fails visibly", () => {
+    const plan = stand(["up", client, "api:slow", "--dry-run", "--json"]);
+    assert.equal(plan.code, 0, plan.out);
+    assert.equal(JSON.parse(plan.stdout).dryRun, true);
+    assert.equal(existsSync(join(dir, "state", "stand", "logs", `${client}-api-slow.log`)), false);
+    const active = () =>
+      spawnSync("systemctl", ["--user", "is-active", "--quiet", `stand-${client}-api-slow`]).status === 0;
+    assert.equal(active(), false);
+    try {
+      const result = stand(["up", client, "api:slow", "--timeout", "1", "--json"]);
+      assert.equal(result.code, 1, result.out);
+      assert.equal(JSON.parse(result.stdout).ok, false);
+      assert.equal(active(), true);
+      const status = stand(["status", client, "api", "--json"]);
+      const services = JSON.parse(status.stdout)[0].repos[0].services;
+      const slow = services.find((svc: { name: string }) => svc.name === "slow");
+      assert.ok(slow);
+      assert.notEqual(slow.state, "running");
+      assert.notEqual(slow.state, "stopped");
+      assert.equal(stand(["up", client, "api:slow", "--timeout", "1"]).code, 1);
+    } finally {
+      const stopped = stand(["down", "--all"]);
+      assert.equal(stopped.code, 0, stopped.out);
+      assert.equal(active(), false);
+    }
+  });
+
   test("up waits for the port, status shows it, a second up is a no-op", () => {
-    const r = stand(["up", "standtest"]);
+    const r = stand(["up", client]);
     assert.equal(r.code, 0, r.out);
     assert.match(r.out, new RegExp(`api:server ready on http://localhost:${port}`));
-    assert.match(stand(["status", "standtest"]).out, new RegExp(`● server:${port}`));
-    assert.match(stand(["up", "standtest", "api:server"]).out, /already running/);
+    assert.match(stand(["status", client]).out, new RegExp(`● server:${port}`));
+    assert.match(stand(["up", client, "api:server"]).out, /already running/);
   });
 
   test("logs show the service output", () => {
-    const r = stand(["logs", "standtest", "--no-follow"]);
+    assert.equal(stand(["up", client, "api:server"]).code, 0);
+    const r = stand(["logs", client, "--no-follow"]);
     assert.match(r.out, new RegExp(`listening ${port}`));
   });
 
   test("restart brings it back", () => {
-    const r = stand(["restart", "standtest", "api"]);
+    assert.equal(stand(["up", client, "api:server"]).code, 0);
+    const r = stand(["restart", client, "api"]);
     assert.equal(r.code, 0, r.out);
     assert.match(r.out, /api:server stopped/);
     assert.match(r.out, /api:server ready/);
   });
 
   test("down stops it and frees the port", () => {
-    const r = stand(["down", "standtest"]);
+    assert.equal(stand(["up", client, "api:server"]).code, 0);
+    const r = stand(["down", client]);
     assert.equal(r.code, 0, r.out);
     assert.match(r.out, /api:server stopped/);
-    assert.match(stand(["status", "standtest"]).out, new RegExp(`· server:${port}`));
-    assert.match(stand(["down", "standtest"]).out, /Nothing was running/);
+    assert.match(stand(["status", client]).out, new RegExp(`· server:${port}`));
+    assert.match(stand(["down", client]).out, /Nothing was running/);
   });
 
   test("a busy port is reported instead of starting", async () => {
+    assert.equal(stand(["down", client]).code, 0);
     const blocker = createServer().listen(port, "127.0.0.1");
     await new Promise((r) => blocker.once("listening", r));
     try {
-      const r = stand(["up", "standtest", "both"]);
+      const r = stand(["up", client, "both"]);
       assert.equal(r.code, 1);
       assert.match(r.out, new RegExp(`:${port} is in use by node \\(pid ${process.pid}\\) in `));
     } finally {
@@ -216,15 +259,15 @@ describe("services", () => {
   });
 
   test("a service that exits shows its log", () => {
-    const r = stand(["up", "standtest", "api:crash"]);
+    const r = stand(["up", client, "api:crash"]);
     assert.equal(r.code, 1);
     assert.match(r.out, /stopped right after starting/);
     assert.match(r.out, /boom/);
   });
 
   test("unknown service lists the choices", () => {
-    const r = stand(["up", "standtest", "api:nope"]);
+    const r = stand(["up", client, "api:nope"]);
     assert.equal(r.code, 2);
-    assert.match(r.out, /Choose from: server, crash/);
+    assert.match(r.out, /Choose from: server, slow, crash/);
   });
 });

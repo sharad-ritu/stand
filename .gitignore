@@ -1,1 +1,5 @@
 node_modules/
+/stand.yaml
+/stand.yml
+.env
+.env.*
