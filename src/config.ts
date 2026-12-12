@@ -17,6 +17,10 @@ export type Repo = {
   services: Map<string, Service>;
   up: string[];
   defaultAll?: boolean;
+  /** Globs for migration files; undefined means the built-in patterns. */
+  migrations?: string[];
+  /** Trusted, read-only status commands run by stand check --checks. */
+  checks: Map<string, string>;
 };
 
 export type Client = {
@@ -117,7 +121,7 @@ export function resolveServices(repo: Repo): void {
 
 function readRepo(client: string, root: string, name: string, value: unknown): Repo {
   const where = `clients.${client}.repos.${name}`;
-  const raw = mapping(value, where, ["base", "path", "compose", "services", "up"]);
+  const raw = mapping(value, where, ["base", "path", "compose", "services", "up", "migrations", "checks"]);
   const base = required(raw.base, `${where}.base`);
   const path = expand(raw.path === undefined ? name : required(raw.path, `${where}.path`), root);
   let composeFile: string | undefined;
@@ -138,7 +142,27 @@ function readRepo(client: string, root: string, name: string, value: unknown): R
   }
   const up = raw.up === undefined ? [...services.keys()] : serviceNames(raw.up, `${where}.up`);
   if (!composeFile) for (const s of up) if (!services.has(s)) throw new UserError(`${where}.up: unknown service ${s}`);
-  return { client, name, path, base, composeFile, services, up, defaultAll: raw.up === undefined };
+  let migrations: string[] | undefined;
+  if (raw.migrations !== undefined) {
+    const list = raw.migrations;
+    if (!Array.isArray(list) || !list.every((g) => typeof g === "string" && g.trim()))
+      throw new UserError(`${where}.migrations must be a list of glob patterns`);
+    migrations = list;
+  }
+  const checks = new Map<string, string>();
+  for (const [key, cmd] of named(raw.checks, `${where}.checks`, true)) checks.set(key, required(cmd, `${where}.checks.${key}`));
+  return {
+    client,
+    name,
+    path,
+    base,
+    composeFile,
+    services,
+    up,
+    defaultAll: raw.up === undefined,
+    migrations,
+    checks,
+  };
 }
 
 export function loadConfig(file = configPath()): Config {

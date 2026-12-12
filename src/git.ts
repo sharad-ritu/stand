@@ -17,12 +17,12 @@ for (const key of [
 ])
   delete gitEnv[key];
 
-const git = (repo: Repo, args: string[], timeoutMs?: number) =>
+export const git = (repo: Repo, args: string[], timeoutMs?: number) =>
   run("git", ["-C", repo.path, ...args], { timeoutMs, env: gitEnv });
 
 const reason = (r: Result) => r.stderr.trim() || r.stdout.trim() || `git exited with ${r.code}`;
 
-async function isRoot(repo: Repo): Promise<boolean> {
+export async function isRoot(repo: Repo): Promise<boolean> {
   const r = await git(repo, ["rev-parse", "--is-inside-work-tree", "--show-prefix"]);
   return r.code === 0 && r.stdout === "true\n\n";
 }

@@ -11,6 +11,7 @@ import {
   takeClient,
 } from "./config.ts";
 import { type RepoState, repoState, requireBranch, switchRepos, syncRepos } from "./git.ts";
+import { checkRepos } from "./check.ts";
 import { doctor } from "./doctor.ts";
 import { printResult } from "./plan.ts";
 import { run } from "./sh.ts";
@@ -24,6 +25,7 @@ ${bold("Usage")}
   stand switch [client] [repo...] <branch>   switch repos to a branch
   stand switch [client] [repo...] --base     switch repos back to their base branch
   stand sync [client] [repo...]              fetch, and fast-forward repos that are only behind
+  stand check [client] [repo...] <branch>    is a feature branch included in each repo's HEAD (or --into)
   stand up [client] [pick...]                start services in the background
   stand down [client] [pick...]              stop services (--all: everything stand started)
   stand restart [client] [pick...]           restart services
@@ -39,6 +41,7 @@ Run stand alone for status. Inside a client's folder you can leave out the clien
 ${bold("Examples")}
   stand switch acme feat/invoices --dry-run
   stand switch acme api --base
+  stand check acme feat/invoices --into main
   stand up acme web:dev api:db,server
   stand logs acme api --no-follow
 
@@ -49,8 +52,10 @@ ${bold("Options")}
   --timeout N    with up/restart: readiness deadline in seconds (default 120)
   -n N           with logs: lines of history to show (default 50)
   --no-follow    with logs: print and exit
+  --into B       with check: compare against branch B (local, else origin/B) instead of HEAD
+  --checks       with check: run the repo's configured status commands
   --dry-run      preview switch or up without changing anything
-  --json         status, list, doctor, switch, sync and up
+  --json         status, list, doctor, switch, sync, check and up
 
 ${bold("Setup")}
   Config: ~/.config/stand/stand.yaml (or $STAND_CONFIG)
@@ -62,6 +67,7 @@ const flags = new Map<string, string[]>([
   ["list", ["json"]],
   ["doctor", ["json"]],
   ["sync", ["json"]],
+  ["check", ["into", "checks", "json"]],
   ["switch", ["stash", "base", "dry-run", "json"]],
   ["up", ["timeout", "dry-run", "json"]],
   ["restart", ["timeout"]],
@@ -92,6 +98,8 @@ async function main(argv: string[]): Promise<number> {
       "no-follow": { type: "boolean" },
       lines: { type: "string", short: "n" },
       timeout: { type: "string" },
+      into: { type: "string" },
+      checks: { type: "boolean" },
       help: { type: "boolean", short: "h" },
     },
   });
@@ -152,6 +160,13 @@ async function main(argv: string[]): Promise<number> {
       json,
     });
     return done ? 0 : 1;
+  }
+  if (cmd === "check") {
+    if (!rest.length) throw new UserError("Which feature branch? e.g. stand check acme feat/invoices --into main");
+    const feature = await requireBranch(rest.at(-1));
+    if (opt.into !== undefined) await requireBranch(opt.into);
+    const repos = pickRepos(client, rest.slice(0, -1));
+    return (await checkRepos(repos, feature, { into: opt.into, checks: Boolean(opt.checks), json })) ? 0 : 1;
   }
   if (cmd === "path" || cmd === "cd") {
     if (rest.length > 1 || (rest.length && !client.repos.has(rest[0])))
@@ -352,7 +367,7 @@ _stand() {
 (( $+functions[compdef] )) && compdef _stand stand`;
 }
 
-const COMMANDS = ["status", "doctor", "switch", "sync", "up", "down", "restart", "logs", "list", "cd", "path", "help"];
+const COMMANDS = ["status", "doctor", "switch", "check", "sync", "up", "down", "restart", "logs", "list", "cd", "path", "help"];
 
 async function complete(cfg: Config, words: string[]): Promise<string[]> {
   if (words.length === 0) return COMMANDS;
@@ -373,7 +388,7 @@ async function complete(cfg: Config, words: string[]): Promise<string[]> {
       for (const s of repo.services.keys()) out.push(`${repo.name}:${s}`);
     }
   }
-  if (cmd === "switch") {
+  if (cmd === "switch" || cmd === "check") {
     const branches = await Promise.all(
       [...client.repos.values()].map((r) =>
         run("git", ["-C", r.path, "for-each-ref", "--format=%(refname:short)", "refs/heads"]),

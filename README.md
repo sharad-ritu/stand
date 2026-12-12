@@ -6,6 +6,7 @@ Stand is a Linux CLI for switching Git branches and running development services
 stand status acme
 stand switch acme feat/invoices --dry-run
 stand switch acme feat/invoices
+stand check acme feat/invoices --into main
 stand up acme billing
 stand logs acme api:server -n 100 --no-follow
 stand down acme billing
@@ -85,6 +86,45 @@ stand sync acme api web
 - `--stash` includes untracked files. Stand leaves each stash in place and prints a recovery command with its exact commit ID. Review the destination branch before applying it. If a checkout fails, inspect the results and `stand status`. Earlier changes remain, and Stand skips later repos. A failed hook can leave a checkout on the new branch.
 - Sync fetches and prunes origin, then fast-forwards clean branches that are only behind. It leaves detached HEADs, branches without upstreams, dirty branches needing updates and diverged histories alone. A failed fetch, unsafe update or missing upstream ref returns a failure. Sync handles each repo independently.
 
+## Check whether a feature is included
+
+```sh
+stand check acme feat/invoices                 # in each repo's current HEAD
+stand check acme api web feat/invoices --into main
+stand check acme feat/invoices --into release --checks --json
+```
+
+Check is read-only and never fetches. Run `stand sync` or `git fetch` first if you need current origin refs. Stand checks the local branch and `origin/<feature>` separately. With `--into`, Stand uses the local target branch and falls back to `origin/<target>`. It also reports the target's distance from its upstream and when the repo last fetched. Each repo gets one status, the worst of its feature refs:
+
+| Status | Meaning |
+| --- | --- |
+| `included` | Every feature commit is reachable from the target. This is the only verified status. |
+| `equivalent` | Every missing commit has a patch-identical commit in the target, as after a cherry-pick or rebase. Not proven. |
+| `content-present` | The files the feature changed are identical in the target, as after a squash merge. Not proven. |
+| `partial` | Some missing commits have equivalents in the target and others do not. |
+| `missing` | The feature has commits the target lacks. |
+| `no-branch` | Neither the local branch nor `origin/<feature>` exists. A merged and deleted branch looks the same. |
+| `unknown` | The repo or target could not be read. See `error`. |
+
+A squash merge followed by later edits to the same files reads as `missing`. Uncommitted changes never count toward inclusion. The report shows them, with each repo's ahead and missing commit counts.
+
+When feature refs differ, the counts and migration files use the ref with the worse status, preferring local on a tie. The report names this ref. Migration signals list the files the feature adds or changes that match `migrations`, a list of globs per repo. By default Stand matches files under `migrations/`, `migration/`, `migrate/` or `alembic/versions/`. For an included feature, Stand measures from the merge commit or the repo's base branch. When it cannot tell where the feature started, as after a fast-forward merge, `since` is null. `missingInTarget` lists migration files that are absent from the target tree. A file in the tree does not mean the migration was applied.
+
+To report applied migrations, CI or similar, add trusted read-only commands under the repo's `checks`. They run only with `--checks`, in the repo folder, with a 30-second timeout. Exit 0 reports `pass`, exit 1 reports `fail`, and any other exit, timeout or missing tool reports `unknown`. Without `--checks` they show as `not-run`. Checks never change the Git verdict or the exit code.
+
+```yaml
+      api:
+        base: main
+        migrations: ["db/migrate/*.rb"]
+        checks:
+          ci: c=$(gh run list --commit "$STAND_TARGET_OID" --limit 1 --json conclusion --jq '.[0].conclusion') || exit 2; [ -n "$c" ] || exit 2; [ "$c" = success ]
+          migrations: out=$(bin/rails db:migrate:status) || exit 2; ! printf '%s\n' "$out" | grep -q '^ *down'
+```
+
+Commands receive `STAND_CLIENT`, `STAND_REPO`, `STAND_FEATURE`, `STAND_FEATURE_OID`, `STAND_TARGET`, `STAND_TARGET_REF`, `STAND_TARGET_OID`, `STAND_STATUS` and `STAND_MIGRATIONS`, which holds the matching files, one per line. The first line of output becomes `detail`. A configured check has no way to verify anything beyond what its own command reports.
+
+Check exits 0 when every selected repo is `included` or `no-branch` and at least one repo is `included`. Otherwise it exits 1.
+
 ## Services
 
 ```sh
@@ -112,11 +152,12 @@ stand doctor acme --json
 stand switch acme feat/invoices --dry-run --json
 stand up acme billing --dry-run --json
 stand status acme --json
+stand check acme feat/invoices --into main --json
 ```
 
 `status --json` retains the original array of clients. Inspect each repo's `exists`, `serviceError` and service states. Status is a snapshot and can succeed with unhealthy services. Use doctor for a pass/fail setup check.
 
-`list`, `doctor`, `switch`, `sync` and `up` accept `--json` and emit a single object with `command`, `ok` and `items`. Only switch and up offer `--dry-run` and report `dryRun`. Restart supports `--timeout` only. Switch results include `stashOid` when work was saved. Usage errors return `{"ok":false,"error":"…"}` in JSON mode. Check the exit code as well. Zero means success, one signals an operational failure, and two indicates invalid usage or configuration. Logs can propagate the underlying command's exit code.
+`list`, `doctor`, `switch`, `sync`, `check` and `up` accept `--json` and emit a single object with `command`, `ok` and `items`. `check` adds `feature` and `into`. Each of its items has `status`, `verified`, `worktree`, `target`, `feature.local`, `feature.remote`, `feature.localVsRemote`, `migrations`, `checks`, `lastFetch`, `notes` and an optional `error`. Only switch and up offer `--dry-run` and report `dryRun`. Restart supports `--timeout` only. Switch results include `stashOid` when work was saved. Usage errors return `{"ok":false,"error":"…"}` in JSON mode. Check the exit code as well. Zero means success, one signals an operational failure, and two indicates invalid usage or configuration. Logs can propagate the underlying command's exit code.
 
 ## Develop
 
