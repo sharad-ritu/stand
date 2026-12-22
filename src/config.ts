@@ -39,7 +39,7 @@ export const configPath = () =>
 const expand = (path: string, base: string) =>
   path === "~" || path.startsWith("~/") ? resolve(homedir(), path.slice(2)) : resolve(base, path);
 
-const NAME = /^[a-z0-9][a-z0-9_-]*$/i;
+export const NAME = /^[a-z0-9][a-z0-9_-]*$/i;
 const SERVICE = /^[a-z0-9_][a-z0-9_.-]*$/i;
 
 function readYaml(file: string, label: string): unknown {

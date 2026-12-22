@@ -78,7 +78,7 @@ if (args[0] === "compose") {
     const want = []; const add = (n) => { for (const d of s.deps[n] ?? []) add(d); if (!want.includes(n)) want.push(n); };
     rest.filter((a) => !a.startsWith("-")).forEach(add);
     for (const n of want) {
-      if (mine.some((c) => c.service === n && c.state === "running")) continue;
+      if (!rest.includes("--build") && mine.some((c) => c.service === n && c.state === "running")) continue;
       for (const c of mine) if (c.service === n) c.state = "removed";
       s.containers = s.containers.filter((c) => c.state !== "removed");
       const id = (++s.seq).toString(16).padStart(8, "0") + "f".repeat(56);
@@ -219,6 +219,22 @@ after(() => {
 // ---------- compose ownership ----------
 
 describe("compose ownership", () => {
+  test("--build previews and rebuilds running Compose services, retaining ownership", () => {
+    const fx = fixture(composeRepo(), {}, composeFiles());
+    assert.equal(fx.run(["up"]).code, 0);
+    const first = idOf(fx.docker(), "web");
+    const preview = fx.run(["up", "--build"], { dryRun: true, json: true });
+    assert.equal(JSON.parse(preview.stdout).items[0].build, true);
+    assert.equal(composeCalls(fx.docker(), "up").length, 1);
+    const rebuilt = fx.run(["up", "--build"]);
+    assert.equal(rebuilt.code, 0, rebuilt.out);
+    const call = composeCalls(fx.docker(), "up").at(-1)!;
+    assert.ok(call.includes("--build") && !call.includes("--no-recreate"));
+    assert.notEqual(idOf(fx.docker(), "web"), first);
+    assert.equal(fx.run(["down-all"]).code, 0);
+    assert.equal(running(fx.docker(), "web").length, 0);
+  });
+
   test("down --all stops only what stand started, never dependencies or neighbours that were already running", () => {
     const fx = fixture(
       composeRepo(),

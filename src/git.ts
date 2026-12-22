@@ -1,7 +1,8 @@
 import { existsSync } from "node:fs";
-import { basename, resolve } from "node:path";
+import { resolve } from "node:path";
 import type { Repo } from "./config.ts";
 import { type PlanOptions, planMode, printResult } from "./plan.ts";
+import { type InstallPlan, planInstalls, runInstalls } from "./install.ts";
 import { run, type Result } from "./sh.ts";
 import { UserError, bold, dim, fail, green, ok, red, tilde, warn, yellow } from "./ui.ts";
 
@@ -61,23 +62,31 @@ export async function repoState(repo: Repo): Promise<RepoState> {
   return s;
 }
 
-const LOCKFILES = new Map([
-  ["package-lock.json", "npm install"],
-  ["pnpm-lock.yaml", "pnpm install"],
-  ["yarn.lock", "yarn install"],
-  ["pubspec.lock", "flutter pub get"],
-]);
-
-/** Lockfiles that differ between two commits, with the install command each needs. */
-async function changedLockfiles(repo: Repo, from: string, to: string): Promise<string[]> {
-  if (!from || !to || from === to) return [];
-  const r = await git(repo, ["diff", "--name-only", from, to, "--"]);
-  const cmds = new Set<string>();
-  for (const file of r.stdout.split("\n")) {
-    const command = LOCKFILES.get(basename(file));
-    if (command) cmds.add(command);
+export async function installRepos(repos: Repo[], opts: PlanOptions): Promise<boolean> {
+  const items = [];
+  let good = true;
+  for (const repo of repos) {
+    const plan: InstallPlan = (await isRoot(repo))
+      ? planInstalls(repo, await git(repo, ["ls-files", "-z", "--deduplicate"]))
+      : { tasks: [], error: "Missing or invalid Git worktree root" };
+    items.push({ client: repo.client, repo: repo.name, path: repo.path, ...plan });
+    if (plan.error) {
+      good = false;
+      if (!opts.json) fail(`${repo.name}: ${plan.error}`);
+    } else if (!plan.tasks.length) {
+      if (!opts.json) console.log(dim(`${repo.name}: no supported lockfiles`));
+    } else if (opts.dryRun) {
+      if (!opts.json) for (const task of plan.tasks) console.log(`would run ${task.command} in ${tilde(task.cwd)}`);
+    } else if (!(await runInstalls(plan, opts.json))) good = false;
   }
-  return [...cmds];
+  if (opts.json) printResult("install", good, items, opts.dryRun);
+  return good;
+}
+
+async function changedLockfiles(repo: Repo, from: string, to: string): Promise<InstallPlan> {
+  if (from && from === to) return { tasks: [] };
+  if (!from || !to) return { tasks: [], error: "Could not determine commits for dependency check" };
+  return planInstalls(repo, await git(repo, ["diff", "--name-only", "-z", "--diff-filter=ACMRT", from, to, "--"]));
 }
 
 type Source = "local" | "origin";
@@ -87,7 +96,7 @@ type Decision =
   | (Target & { action: "stay"; stash: false })
   | (Target & { action: "switch"; stash: boolean; mainWorktree: string });
 type Plan = { repo: Repo; state: RepoState; decision: Decision };
-type SwitchOptions = PlanOptions & { explicit: boolean; stash: boolean };
+type SwitchOptions = PlanOptions & { explicit: boolean; stash: boolean; install: boolean; sync: boolean };
 
 export async function requireBranch(branch: string | undefined): Promise<string> {
   if (!branch) throw new UserError("Which branch? e.g. stand switch acme feat/invoices");
@@ -115,6 +124,23 @@ async function findBranch(repo: Repo, name: string): Promise<Source | undefined>
   if (remote.code === 2) return;
   if (remote.code !== 0) throw new UserError(`cannot check origin for "${name}": ${reason(remote)}`);
   return "origin";
+}
+
+async function operationError(repo: Repo): Promise<string | undefined> {
+  const dir = await git(repo, ["rev-parse", "--absolute-git-dir"]);
+  if (dir.code !== 0) return reason(dir);
+  for (const marker of [
+    "MERGE_HEAD",
+    "rebase-merge",
+    "rebase-apply",
+    "CHERRY_PICK_HEAD",
+    "REVERT_HEAD",
+    "sequencer",
+    "index.lock",
+  ]) {
+    if (existsSync(resolve(dir.stdout.trimEnd(), marker)))
+      return `Git operation in progress (${marker})`;
+  }
 }
 
 async function decide(
@@ -146,20 +172,8 @@ async function decide(
       return { action: "blocked", error: `"${target}" is already checked out in worktree ${tilde(path)}` };
   }
 
-  const dir = await git(repo, ["rev-parse", "--absolute-git-dir"]);
-  if (dir.code !== 0) return { action: "blocked", error: reason(dir) };
-  for (const marker of [
-    "MERGE_HEAD",
-    "rebase-merge",
-    "rebase-apply",
-    "CHERRY_PICK_HEAD",
-    "REVERT_HEAD",
-    "sequencer",
-    "index.lock",
-  ]) {
-    if (existsSync(resolve(dir.stdout.trimEnd(), marker)))
-      return { action: "blocked", error: `Git operation in progress (${marker})` };
-  }
+  const error = await operationError(repo);
+  if (error) return { action: "blocked", error };
   if (state.changes && !opts.stash)
     return {
       action: "blocked",
@@ -170,14 +184,13 @@ async function decide(
 
 type Outcome =
   | { result: "skipped" | "planned" | "unchanged" }
-  | { result: "switched"; stashOid?: string; installs: string[]; behind?: number }
+  | { result: "switched"; stashOid?: string; behind?: number }
   | { result: "failed"; error: string; stashOid?: string; current?: string };
 
 const oid = async (repo: Repo, ref: string) =>
   (await git(repo, ["rev-parse", "--verify", "--quiet", ref])).stdout.trim();
 
 async function executeSwitch(repo: Repo, step: Extract<Decision, { action: "switch" }>): Promise<Outcome> {
-  const before = await oid(repo, "HEAD");
   let stashOid: string | undefined;
   if (step.stash) {
     const prev = await oid(repo, "refs/stash");
@@ -206,11 +219,10 @@ async function executeSwitch(repo: Repo, step: Extract<Decision, { action: "swit
       current: state.branch,
       error: r.code ? reason(r) : "branch verification failed",
     };
-  const installs = await changedLockfiles(repo, before, await oid(repo, "HEAD"));
-  return { result: "switched", stashOid, installs, behind: state.behind };
+  return { result: "switched", stashOid, behind: state.behind };
 }
 
-function reportSwitch(plan: Plan, outcome: Outcome, branch?: string) {
+function reportSwitch(plan: Plan, outcome: Outcome, sync: boolean, branch?: string) {
   const { repo, state, decision } = plan;
   const name = bold(repo.name.padEnd(10));
   if (decision.action === "blocked") fail(`${name} ${decision.error}`);
@@ -222,7 +234,7 @@ function reportSwitch(plan: Plan, outcome: Outcome, branch?: string) {
     const notes = [];
     if (decision.source === "origin") notes.push("new local branch from origin");
     if (decision.fallback) notes.push(`no "${branch}" here, using base`);
-    if (outcome.result === "switched" && outcome.behind)
+    if (outcome.result === "switched" && outcome.behind && !sync)
       notes.push(yellow(`${outcome.behind} behind upstream, run stand sync`));
     const action =
       decision.action === "stay"
@@ -235,8 +247,6 @@ function reportSwitch(plan: Plan, outcome: Outcome, branch?: string) {
           : "would switch "
         : "";
     ok(`${name} ${prefix}${action}${notes.length ? dim("  " + notes.join(", ")) : ""}`);
-    if (outcome.result === "switched")
-      for (const cmd of outcome.installs) warn(`dependencies changed, run ${bold(cmd)} in ${tilde(repo.path)}`);
   }
   if ("stashOid" in outcome && outcome.stashOid) {
     const path = repo.path.replaceAll("'", "'\\''");
@@ -294,24 +304,65 @@ export async function switchRepos(repos: Repo[], branch: string | undefined, opt
   let good = operation !== "blocked";
   if (!good && !opts.json) console.log(red(bold("Nothing switched.")) + " Fix these first:");
   const items = [];
+  const before = new Map<Repo, string>();
   for (const plan of plans) {
     const { repo, state, decision } = plan;
     let outcome: Outcome;
     if (!good || decision.action === "blocked") outcome = { result: "skipped" };
     else if (operation === "preview") outcome = { result: "planned" };
-    else if (decision.action === "stay") outcome = { result: "unchanged" };
-    else outcome = await executeSwitch(repo, decision);
+    else {
+      before.set(repo, await oid(repo, "HEAD"));
+      outcome = decision.action === "stay" ? { result: "unchanged" } : await executeSwitch(repo, decision);
+    }
     if (outcome.result === "failed") good = false;
-    if (!opts.json) reportSwitch(plan, outcome, branch);
+    if (!opts.json) reportSwitch(plan, outcome, opts.sync, branch);
     items.push({ client: repo.client, repo: repo.name, path: repo.path, from: state.branch, ...decision, ...outcome });
   }
-  if (opts.json) printResult("switch", good, items, opts.dryRun);
-  else if (!good && operation === "execute")
+  if (!good && operation === "execute" && !opts.json)
     warn("Switch failed. Earlier changes were kept. Remaining repos were skipped.");
+  if (good && operation === "preview" && !opts.json) {
+    if (opts.sync) console.log("Would sync each destination branch with its upstream.");
+    if (opts.install) console.log("Would install dependencies where lockfiles change.");
+  }
+  if (good && operation === "execute" && opts.sync) {
+    const results = await Promise.all(repos.map(syncRepo));
+    for (const [i, result] of results.entries()) {
+      Object.assign(items[i], { sync: result, ...(result.ok ? { behind: undefined } : {}) });
+      if (!opts.json) reportSync(repos[i], result);
+      if (!result.ok) good = false;
+    }
+  }
+  // Compare the original checkout with the final HEAD once, even when both steps changed it.
+  const canInstall = good && opts.install;
+  for (const [i, item] of items.entries()) {
+    if (item.result !== "switched" && !(item.result === "unchanged" && opts.sync)) continue;
+    const repo = repos[i];
+    const dependencies = await changedLockfiles(repo, before.get(repo)!, await oid(repo, "HEAD"));
+    const installs = [...new Set(dependencies.tasks.map((task) => task.command))];
+    Object.assign(item, { dependencies, installs });
+    if (!(await handleDependencies(repo, dependencies, canInstall, opts.json))) good = false;
+  }
+  if (opts.json) printResult("switch", good, items, opts.dryRun);
   return good;
 }
 
-async function syncRepo(repo: Repo) {
+async function handleDependencies(repo: Repo, plan: InstallPlan, install: boolean, json: boolean) {
+  if (plan.error && !json) warn(`${repo.name}: ${plan.error}`);
+  if (install) return runInstalls(plan, json);
+  if (!json)
+    for (const { command, cwd } of plan.tasks)
+      warn(`dependencies changed, run ${bold(command)} in ${tilde(cwd)}`);
+  return true;
+}
+
+type SyncResult = { ok: boolean; message: string; branch?: string };
+
+function reportSync(repo: Repo, result: SyncResult) {
+  const branch = result.branch ? dim(`${result.branch}: `) : "";
+  (result.ok ? ok : warn)(`${repo.client} ${bold(repo.name.padEnd(10))} ${branch}${result.message}`);
+}
+
+async function syncRepo(repo: Repo): Promise<SyncResult> {
   if (!(await isRoot(repo))) return { ok: false, message: "missing or not a Git worktree root" };
   const f = await git(repo, ["fetch", "--prune", "--quiet", "origin"], 60_000);
   if (f.code !== 0) return { ok: false, message: `fetch failed: ${reason(f)}` };
@@ -326,21 +377,58 @@ async function syncRepo(repo: Repo) {
   if (!behind) return { ok: true, branch, message: ahead ? `up to date, ${ahead} to push` : "up to date" };
   if (ahead) return { ok: false, branch, message: `diverged (${ahead} ahead, ${behind} behind), left alone` };
   if (s.changes) return { ok: false, branch, message: `${behind} behind but has uncommitted changes, left alone` };
+  const error = await operationError(repo);
+  if (error) return { ok: false, branch, message: error };
   const m = await git(repo, ["merge", "--ff-only", "--quiet", "@{u}"]);
   if (m.code !== 0) return { ok: false, branch, message: reason(m) };
   return { ok: true, branch, message: `pulled ${behind} commit${behind === 1 ? "" : "s"}` };
 }
 
-export async function syncRepos(repos: Repo[], json: boolean): Promise<boolean> {
-  const items = await Promise.all(
-    repos.map(async (repo) => ({ client: repo.client, repo: repo.name, ...(await syncRepo(repo)) })),
-  );
-  const good = items.every((item) => item.ok);
-  if (json) printResult("sync", good, items);
-  else
-    for (const item of items) {
-      const branch = item.branch ? dim(`${item.branch}: `) : "";
-      (item.ok ? ok : warn)(`${item.client} ${bold(item.repo.padEnd(10))} ${branch}${item.message}`);
+async function updateRepo(repo: Repo): Promise<SyncResult> {
+  const state = await repoState(repo);
+  const branch = state.branch;
+  if (!state.exists || state.detached || !branch || state.changes)
+    return { ok: false, branch, message: "update requires a clean worktree on a branch" };
+  const error = await operationError(repo);
+  if (error) return { ok: false, branch, message: error };
+  const base = await requireBranch(repo.base);
+  const ref = `refs/remotes/origin/${base}`;
+  const fetch = await git(repo, ["fetch", "--quiet", "origin", `+refs/heads/${base}:${ref}`], 60_000);
+  if (fetch.code) return { ok: false, branch, message: reason(fetch) };
+  const target = await oid(repo, ref);
+  const before = await oid(repo, "HEAD");
+  if (branch !== base) {
+    const check = await git(repo, ["merge-tree", "--write-tree", before, target]);
+    if (check.code) {
+      const message = check.code === 1 ? `conflicts with origin/${base}, left alone` : reason(check);
+      return { ok: false, branch, message };
     }
+  }
+  const current = await repoState(repo);
+  if (current.branch !== branch || current.changes || (await oid(repo, "HEAD")) !== before)
+    return { ok: false, branch, message: "checkout changed during update" };
+  const merge = await git(
+    repo,
+    ["merge", branch === base ? "--ff-only" : "--ff", "--no-edit", "-m", `Merge origin/${base} into ${branch}`, target],
+    120_000,
+  );
+  if (merge.code) return { ok: false, branch, message: reason(merge) };
+  return { ok: true, branch, message: before === (await oid(repo, "HEAD")) ? "up to date" : `updated from origin/${base}` };
+}
+
+export async function syncRepos(repos: Repo[], json: boolean, install: boolean, command: "sync" | "update" = "sync") {
+  const items = await Promise.all(repos.map(async (repo) => {
+    const before = await oid(repo, "HEAD");
+    const result = await (command === "sync" ? syncRepo(repo) : updateRepo(repo));
+    const after = result.ok ? await oid(repo, "HEAD") : before;
+    const dependencies = before !== after ? await changedLockfiles(repo, before, after) : undefined;
+    return { client: repo.client, repo: repo.name, ...result, dependencies };
+  }));
+  for (const [i, item] of items.entries()) {
+    if (!json) reportSync(repos[i], item);
+    if (item.dependencies && !(await handleDependencies(repos[i], item.dependencies, install, json))) item.ok = false;
+  }
+  const good = items.every((item) => item.ok);
+  if (json) printResult(command, good, items);
   return good;
 }

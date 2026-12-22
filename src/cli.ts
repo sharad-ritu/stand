@@ -10,7 +10,8 @@ import {
   parsePicks,
   takeClient,
 } from "./config.ts";
-import { type RepoState, repoState, requireBranch, switchRepos, syncRepos } from "./git.ts";
+import { type RepoState, installRepos, repoState, requireBranch, switchRepos, syncRepos } from "./git.ts";
+import { pickServices } from "./picker.ts";
 import { checkRepos } from "./check.ts";
 import { doctor } from "./doctor.ts";
 import { printResult } from "./plan.ts";
@@ -21,9 +22,12 @@ import { UserError, bold, cyan, dim, red, table, tilde, warn, yellow } from "./u
 const HELP = `${bold("stand")} — switch branches and start services across a client's repos, from any folder.
 
 ${bold("Usage")}
+  stand st                                  alias for status
+  stand update [client] [repo...]            merge origin/<base> into current branches
   stand status [client] [repo...]            branch, changes and services for each repo
   stand switch [client] [repo...] <branch>   switch repos to a branch
   stand switch [client] [repo...] --base     switch repos back to their base branch
+  stand install [client] [repo...]           install dependencies at tracked lockfiles
   stand sync [client] [repo...]              fetch, and fast-forward repos that are only behind
   stand check [client] [repo...] <branch>    is a feature branch included in each repo's HEAD (or --into)
   stand up [client] [pick...]                start services in the background
@@ -46,6 +50,10 @@ ${bold("Examples")}
   stand logs acme api --no-follow
 
 ${bold("Options")}
+  -i, --interactive  with up: choose services and optionally save a preset
+  --sync         with switch: fast-forward from upstream after checkout
+  --build        with up: build selected Compose services before starting
+  --install      with switch, sync or update: install where lockfiles changed
   --stash        stash uncommitted changes instead of refusing to switch
   --base         with switch: go back to each repo's base branch
   --all          with down: stop everything stand started, in every client
@@ -54,8 +62,8 @@ ${bold("Options")}
   --no-follow    with logs: print and exit
   --into B       with check: compare against branch B (local, else origin/B) instead of HEAD
   --checks       with check: run the repo's configured status commands
-  --dry-run      preview switch or up without changing anything
-  --json         status, list, doctor, switch, sync, check and up
+  --dry-run      preview switch, install or up without changing anything
+  --json         status, list, doctor, switch, install, sync, update, check and up
 
 ${bold("Setup")}
   Config: ~/.config/stand/stand.yaml (or $STAND_CONFIG)
@@ -66,10 +74,12 @@ const flags = new Map<string, string[]>([
   ["status", ["json"]],
   ["list", ["json"]],
   ["doctor", ["json"]],
-  ["sync", ["json"]],
+  ["install", ["dry-run", "json"]],
+  ["sync", ["json", "install"]],
+  ["update", ["json", "install"]],
   ["check", ["into", "checks", "json"]],
-  ["switch", ["stash", "base", "dry-run", "json"]],
-  ["up", ["timeout", "dry-run", "json"]],
+  ["switch", ["stash", "base", "sync", "install", "dry-run", "json"]],
+  ["up", ["interactive", "build", "timeout", "dry-run", "json"]],
   ["restart", ["timeout"]],
   ["down", ["all"]],
   ["logs", ["lines", "no-follow"]],
@@ -90,6 +100,10 @@ async function main(argv: string[]): Promise<number> {
     allowPositionals: true,
     tokens: true,
     options: {
+      sync: { type: "boolean" },
+      interactive: { type: "boolean", short: "i" },
+      build: { type: "boolean" },
+      install: { type: "boolean" },
       stash: { type: "boolean" },
       base: { type: "boolean" },
       all: { type: "boolean" },
@@ -103,7 +117,8 @@ async function main(argv: string[]): Promise<number> {
       help: { type: "boolean", short: "h" },
     },
   });
-  const [cmd = "status", ...args] = positionals;
+  const [verb = "status", ...args] = positionals;
+  const cmd = verb === "st" ? "status" : verb;
   const allowed = flags.get(cmd);
   if (!allowed) throw new UserError(`Unknown command "${cmd}". Run stand help.`);
   const seen = new Set<string>();
@@ -147,14 +162,18 @@ async function main(argv: string[]): Promise<number> {
     if (cmd === "status") return status(selection, json);
     const repos = selection.flatMap((s) => s.repos);
     if (cmd === "doctor") return doctor(cfg, repos, json);
-    return (await syncRepos(repos, json)) ? 0 : 1;
+    return (await syncRepos(repos, json, Boolean(opt.install))) ? 0 : 1;
   }
   if (!client) throw new UserError(`Which client? Choose from: ${[...cfg.clients.keys()].join(", ")}`);
+  if (cmd === "update") return (await syncRepos(pickRepos(client, rest), json, Boolean(opt.install), "update")) ? 0 : 1;
+  if (cmd === "install") return (await installRepos(pickRepos(client, rest), { dryRun, json })) ? 0 : 1;
   if (cmd === "switch") {
     const branch = opt.base ? undefined : await requireBranch(rest.at(-1));
     const names = opt.base ? rest : rest.slice(0, -1);
     const done = await switchRepos(pickRepos(client, names), branch, {
       explicit: names.length > 0,
+      sync: Boolean(opt.sync),
+      install: Boolean(opt.install),
       stash: Boolean(opt.stash),
       dryRun,
       json,
@@ -177,10 +196,13 @@ async function main(argv: string[]): Promise<number> {
     return 0;
   }
 
-  const picks = parsePicks(client, rest);
+  const picks = opt.interactive
+    ? await pickServices(cfg, client, rest, dryRun)
+    : parsePicks(client, rest);
+  if (!picks) return 130;
   switch (cmd) {
     case "up":
-      return (await up(cfg, targets(client, picks, "up"), timeout, { dryRun, json })) ? 0 : 1;
+      return (await up(cfg, targets(client, picks, "up"), timeout, { dryRun, json, build: Boolean(opt.build) })) ? 0 : 1;
     case "down":
       return (await down(targets(client, picks, "all"))) ? 0 : 1;
     case "restart":
@@ -367,7 +389,7 @@ _stand() {
 (( $+functions[compdef] )) && compdef _stand stand`;
 }
 
-const COMMANDS = ["status", "doctor", "switch", "check", "sync", "up", "down", "restart", "logs", "list", "cd", "path", "help"];
+const COMMANDS = ["status", "st", "update", "doctor", "switch", "install", "check", "sync", "up", "down", "restart", "logs", "list", "cd", "path", "help"];
 
 async function complete(cfg: Config, words: string[]): Promise<string[]> {
   if (words.length === 0) return COMMANDS;

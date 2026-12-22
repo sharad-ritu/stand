@@ -7,7 +7,7 @@ export function planMode(options: PlanOptions, items: { action: string }[]) {
 }
 
 export function printResult(
-  command: "switch" | "up" | "sync" | "doctor" | "list",
+  command: "update" | "install" | "switch" | "up" | "sync" | "doctor" | "list",
   ok: boolean,
   items: object[],
   dryRun?: boolean,

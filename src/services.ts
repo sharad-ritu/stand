@@ -332,6 +332,7 @@ export type UpItem = {
   cwd: string;
   log?: string;
   composeFile?: string;
+  build?: boolean;
   result?: { status: UpStatus; detail?: string; elapsedMs?: number };
 };
 
@@ -341,7 +342,7 @@ type ComposeGroup = { repo: Repo; steps: Step[]; before: ComposeRow[] };
 type Plan = { steps: Step[]; compose: ComposeGroup[]; mise?: string };
 
 /** Decides what `up` would do for every target without changing anything. */
-async function planUp(cfg: Config, list: Target[]): Promise<Plan> {
+async function planUp(cfg: Config, list: Target[], build = false): Promise<Plan> {
   const steps: Step[] = [];
   const compose: ComposeGroup[] = [];
   const claimed = new Map<number, string>();
@@ -364,10 +365,11 @@ async function planUp(cfg: Config, list: Target[]): Promise<Plan> {
     const g: ComposeGroup = { repo, steps: [], before: typeof rows === "string" ? [] : rows };
     for (const t of group) {
       const svc = t.svc as ComposeService;
-      const item: UpItem = { ...base(t), ports: svc.ports, composeFile: repo.composeFile };
+      const item: UpItem = { ...base(t), ports: svc.ports, composeFile: repo.composeFile, build: build || undefined };
       g.steps.push({ t, item });
       if (typeof rows === "string") block(item, rows);
       else if (rows.some((r) => r.Service === svc.name && isRunning(r))) {
+        if (build) continue;
         // Already running isn't the same as ready: say what is still missing, and up will wait for it.
         const row = rows.find((r) => r.Service === svc.name && isRunning(r))!;
         const closed: number[] = [];
@@ -425,7 +427,7 @@ function printPlan(plan: Plan) {
     const name = bold(`${item.repo}:${item.service}`);
     const where = item.kind === "run" ? `unit ${item.unit}` : `docker compose ${tilde(item.composeFile ?? "")}`;
     const ports = item.port ? `:${item.port}` : item.ports?.length ? `:${item.ports.join(",")}` : "";
-    if (item.action === "start") return [green("start"), name, dim(ports), dim(`${where}  in ${tilde(item.cwd)}`)];
+    if (item.action === "start") return [green(item.build ? "build + start" : "start"), name, dim(ports), dim(`${where}  in ${tilde(item.cwd)}`)];
     if (item.action === "skip") return [dim("skip"), name, dim(ports), dim(item.reason ?? "")];
     return [red("blocked"), name, dim(ports), red(item.reason ?? "")];
   });
@@ -438,7 +440,7 @@ export async function up(
   cfg: Config,
   list: Target[],
   timeoutSec: number,
-  options: PlanOptions = { dryRun: false, json: false },
+  options: PlanOptions & { build?: boolean } = { dryRun: false, json: false },
 ): Promise<boolean> {
   const prev = toStderr;
   toStderr = options.json;
@@ -447,7 +449,7 @@ export async function up(
     let good = true;
     if (!list.length) warn("Nothing to start: no services picked. Run stand list to see them.");
     else {
-      const plan = await planUp(cfg, list);
+      const plan = await planUp(cfg, list, options.build);
       items = plan.steps.map((s) => s.item);
       const mode = planMode(options, items);
       if (mode === "execute") good = await execute(plan, timeoutSec);
@@ -484,10 +486,25 @@ async function execute(plan: Plan, timeoutSec: number): Promise<boolean> {
     const start = g.steps.filter((s) => s.item.action === "start");
     if (!start.length) continue;
     const names = start.map((s) => s.t.svc.name);
-    say(dim(`docker compose up -d ${names.join(" ")}  (${tilde(g.repo.path)})`));
+    const build = start[0].item.build;
+    const flag = build ? "--build" : "--no-recreate";
+    // A rebuild may replace a container. Only carry ownership forward for verified Stand services.
+    if (build) {
+      const record = composeRecord(g.repo.client, g.repo.name);
+      const checked = await verifyOwned(record?.containers ?? []);
+      if (typeof checked === "string") {
+        fail(checked);
+        for (const s of start) setResult(s.item, "failed", checked);
+        continue;
+      }
+      g.before = g.before.filter((row) =>
+        !row.ID || !checked.live.some((c) => sameId(c.id, row.ID!) && names.includes(c.service)),
+      );
+    }
+    say(dim(`docker compose up -d ${flag} ${names.join(" ")}  (${tilde(g.repo.path)})`));
     const code = await attach(
       "docker",
-      ["compose", "-f", g.repo.composeFile!, "up", "-d", "--no-recreate", ...names],
+      ["compose", "-f", g.repo.composeFile!, "up", "-d", flag, ...names],
       g.repo.path,
       toStderr ? 2 : "inherit",
     );
