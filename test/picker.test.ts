@@ -66,6 +66,8 @@ clients:
   assert.match(preview.result, /web:chalk/);
   assert.doesNotMatch(preview.result, /api:server|web:school/);
   assert.equal((await interact("school", "\x03")).code, 130);
+  // Neither a dry run nor a cancelled picker counts as the last selection.
+  assert.match((await interact("", "\x03")).output, /0 selected/);
   assert.equal(readFileSync(file, "utf8"), config);
   const save = await interact("school", " sschool\r2\r");
   assert.match(save.output, /Name already used/);
@@ -86,8 +88,14 @@ echo '{"Service":"redis","State":"running"}'
 `, { mode: 0o755 });
   writeFileSync(join(dir, "systemctl"), "#!/bin/sh\necho 'stand-demo-api-server.service loaded active running'\n", { mode: 0o755 });
   const running = await interact("", "\x1b[A q");
-  assert.match(running.output, /0 selected/);
-  assert.match(running.output, /○ server \(already running\)/);
+  assert.match(running.output, /2 selected/);
+  assert.match(running.output, /Restored your last selection/);
+  assert.match(running.output, /◉ server \(already running\)/);
   assert.match(running.output, /◉ redis \(already running\)/);
   assert.doesNotMatch(running.output, /school \(already running\)/);
+
+  // A remembered service that is gone from this branch is left out, and an explicit pick wins over the memory.
+  writeFileSync(file, config.replace("          chalk: { run: echo chalk }\n", "").replace("school: { run", "shop: { run").replace("[school]", "[shop]"));
+  assert.match((await interact("", "\x03")).output, /1 selected/);
+  assert.match((await interact("web:shop", "\x03")).output, /1 selected[^]*○ server[^]*◉ shop/);
 });

@@ -47,10 +47,12 @@ ${bold("Examples")}
   stand switch acme api --base
   stand check acme feat/invoices --into main
   stand up acme web:dev api:db,server
+  stand up acme --from globex -i
   stand logs acme api --no-follow
 
 ${bold("Options")}
-  -i, --interactive  with up: choose services and optionally save a preset
+  -i, --interactive  with up: choose services, starting from your last selection
+  --from C       with up: stop client C first, once the new services are clear to start
   --sync         with switch: fast-forward from upstream after checkout
   --build        with up: build selected Compose services before starting
   --install      with switch, sync or update: install where lockfiles changed
@@ -79,7 +81,7 @@ const flags = new Map<string, string[]>([
   ["update", ["json", "install"]],
   ["check", ["into", "checks", "json"]],
   ["switch", ["stash", "base", "sync", "install", "dry-run", "json"]],
-  ["up", ["interactive", "build", "timeout", "dry-run", "json"]],
+  ["up", ["interactive", "from", "build", "timeout", "dry-run", "json"]],
   ["restart", ["timeout"]],
   ["down", ["all"]],
   ["logs", ["lines", "no-follow"]],
@@ -113,6 +115,7 @@ async function main(argv: string[]): Promise<number> {
       lines: { type: "string", short: "n" },
       timeout: { type: "string" },
       into: { type: "string" },
+      from: { type: "string" },
       checks: { type: "boolean" },
       help: { type: "boolean", short: "h" },
     },
@@ -196,13 +199,19 @@ async function main(argv: string[]): Promise<number> {
     return 0;
   }
 
+  const from = opt.from === undefined ? undefined : cfg.clients.get(opt.from);
+  if (opt.from !== undefined && !from)
+    throw new UserError(`--from: unknown client "${opt.from}". Choose from: ${[...cfg.clients.keys()].join(", ")}`);
+  if (from === client) throw new UserError(`--from needs a different client. To restart this one: stand restart ${client.name}`);
+  // Read its Compose files now, so a broken one is reported before the picker opens.
+  if (from) parsePicks(from, []);
   const picks = opt.interactive
     ? await pickServices(cfg, client, rest, dryRun)
     : parsePicks(client, rest);
   if (!picks) return 130;
   switch (cmd) {
     case "up":
-      return (await up(cfg, targets(client, picks, "up"), timeout, { dryRun, json, build: Boolean(opt.build) })) ? 0 : 1;
+      return (await up(cfg, targets(client, picks, "up"), timeout, { dryRun, json, build: Boolean(opt.build), from })) ? 0 : 1;
     case "down":
       return (await down(targets(client, picks, "all"))) ? 0 : 1;
     case "restart":
@@ -395,6 +404,7 @@ async function complete(cfg: Config, words: string[]): Promise<string[]> {
   if (words.length === 0) return COMMANDS;
   const [cmd, ...rest] = words;
   if (!cmd || !COMMANDS.includes(cmd) || cmd === "help") return [];
+  if (cmd === "up" && rest.at(-1) === "--from") return [...cfg.clients.keys()];
   const named = rest[0] && cfg.clients.get(rest[0]);
   const client = named || locate(cfg).client;
   const out: string[] = [];

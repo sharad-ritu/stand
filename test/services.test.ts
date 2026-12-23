@@ -746,3 +746,101 @@ describe("run services", needsSystemd, () => {
     }
   });
 });
+
+describe("up --from", needsSystemd, () => {
+  const other = `${client}b`;
+  const listen = (port: number) => `node -e 'require("http").createServer().listen(${port},"127.0.0.1")'`;
+  const active = (repo: string) =>
+    spawnSync("systemctl", ["--user", "is-active", `stand-${repo}`], { encoding: "utf8" }).stdout.trim() === "active";
+
+  /** Two clients whose servers want the same port, with the first one running. */
+  async function pair(extra = "") {
+    const port = await freePort();
+    const fx = fixture(
+      `app:\n  base: main\n  compose: true\n  up: [web, srv]\n  services:\n    srv: { run: ${JSON.stringify(listen(port))}, port: ${port} }`,
+      { deps: { web: ["redis"] } },
+      { ...composeFiles(), "ui/README": "x" },
+    );
+    writeFileSync(
+      fx.env.STAND_CONFIG!,
+      readFileSync(fx.env.STAND_CONFIG!, "utf8") +
+        `  ${other}:\n    root: ${fx.dir}\n    repos:\n      ui:\n        base: main\n        services:\n` +
+        `          dev: { run: ${JSON.stringify(listen(port))}, port: ${port} }\n${extra}`,
+    );
+    const first = fx.run(["up"]);
+    assert.equal(first.code, 0, first.out);
+    const swap = (...args: string[]) => {
+      const r = spawnSync(process.execPath, [cli, "up", other, "--timeout", "10", "--json", ...args], {
+        env: fx.env,
+        encoding: "utf8",
+        cwd: fx.dir,
+        timeout: 20_000,
+      });
+      return { code: r.status, doc: JSON.parse(r.stdout), out: r.stdout + r.stderr };
+    };
+    return { fx, port, swap };
+  }
+
+  test("previews, then stops one client's services and containers and starts the other on the same port", async () => {
+    const { fx, swap } = await pair();
+    try {
+      const plain = swap();
+      assert.equal(plain.code, 1);
+      assert.match(plain.doc.items[0].reason, new RegExp(`Add --from ${client} to stop`));
+
+      const preview = swap("--from", client, "--dry-run");
+      assert.equal(preview.code, 0, preview.out);
+      assert.deepEqual(preview.doc.from, { client, services: ["app:web", "app:redis", "app:srv"] });
+      assert.ok(active(`${client}-app-srv`), "a dry run stops nothing");
+
+      const done = swap("--from", client);
+      assert.equal(done.code, 0, done.out);
+      assert.equal(done.doc.items[0].result.status, "ready");
+      assert.ok(!active(`${client}-app-srv`));
+      assert.equal(running(fx.docker(), "web").length + running(fx.docker(), "redis").length, 0);
+      assert.ok(active(`${other}-ui-dev`));
+    } finally {
+      fx.run(["down-all"]);
+    }
+  });
+
+  test("leaves the first client running when the second is blocked by something else", async () => {
+    const taken = createServer();
+    await new Promise<void>((r) => taken.listen(0, "127.0.0.1", r));
+    const { port } = taken.address() as { port: number };
+    const { fx, swap } = await pair(`          extra: { run: "sleep 60", port: ${port} }\n`);
+    try {
+      const r = swap("--from", client);
+      assert.equal(r.code, 1, r.out);
+      assert.deepEqual(
+        r.doc.items.map((i: UpItem) => i.result?.status),
+        ["not-started", "blocked"],
+      );
+      assert.ok(active(`${client}-app-srv`));
+      assert.equal(running(fx.docker(), "web").length, 1);
+    } finally {
+      taken.close();
+      fx.run(["down-all"]);
+    }
+  });
+
+  test("starts nothing when the first client cannot be fully stopped", async () => {
+    const { fx, swap } = await pair();
+    try {
+      fx.setDocker((s) => (s.mode = "down"));
+      const r = swap("--from", client);
+      assert.equal(r.code, 1, r.out);
+      assert.equal(r.doc.items[0].result.status, "not-started");
+      assert.ok(!active(`${other}-ui-dev`));
+    } finally {
+      fx.setDocker((s) => (s.mode = "ok"));
+      fx.run(["down-all"]);
+    }
+  });
+
+  test("needs another known client", () => {
+    const fx = fixture(`app:\n  base: main\n  services:\n    srv: { run: "sleep 60" }`, {}, { "app/README": "x" });
+    assert.match(fx.run(["up", "--from", client]).out, /needs a different client/);
+    assert.match(fx.run(["up", "--from", "nope"]).out, /unknown client "nope"/);
+  });
+});

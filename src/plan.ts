@@ -11,6 +11,7 @@ export function printResult(
   ok: boolean,
   items: object[],
   dryRun?: boolean,
+  extra?: object,
 ) {
-  console.log(JSON.stringify({ command, dryRun, ok, items }, null, 2));
+  console.log(JSON.stringify({ command, dryRun, ok, ...extra, items }, null, 2));
 }

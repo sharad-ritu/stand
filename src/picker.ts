@@ -1,9 +1,11 @@
 import { randomUUID } from "node:crypto";
 import { chmodSync, readFileSync, realpathSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
 import { emitKeypressEvents, type Key } from "node:readline";
 import { isDeepStrictEqual } from "node:util";
 import { parse, parseDocument } from "yaml";
 import { type Client, type Config, type Pick, NAME, loadConfig, parsePicks, resolveServices } from "./config.ts";
+import { stateDir, writeJson } from "./ownership.ts";
 import { activeUnits, composeStates, unitName } from "./services.ts";
 import { UserError, bold, cyan, dim, green, yellow } from "./ui.ts";
 
@@ -34,6 +36,18 @@ function savePreset(cfg: Config, client: Client, name: string, picks: Pick[], or
   } catch (error) {
     unlinkSync(tmp);
     throw error;
+  }
+}
+
+const lastFile = (client: Client) => join(stateDir(), "last", `${client.name}.json`);
+
+/** The services confirmed last time as repo:service, or none when there is no readable record. */
+function lastSelection(client: Client): string[] {
+  try {
+    const ids: unknown = JSON.parse(readFileSync(lastFile(client), "utf8"));
+    return Array.isArray(ids) ? ids.filter((id) => typeof id === "string") : [];
+  } catch {
+    return [];
   }
 }
 
@@ -68,9 +82,14 @@ export async function pickServices(cfg: Config, client: Client, tokens: string[]
     }
   }
   if (!rows.length) throw new UserError("No available services. Run stand list " + client.name);
+  if (!tokens.length) {
+    // Services can disappear with the branch, so only restore the ones on offer.
+    const last = lastSelection(client);
+    for (const { id } of rows) if (last.includes(id)) selected.add(id);
+  }
   let cursor = 0;
   let name: string | undefined;
-  let message = "";
+  let message = !tokens.length && selected.size ? "Restored your last selection." : "";
   function draw() {
     const width = Math.max(1, (output.columns || 80) - 1);
     const lines = [bold(`${client.name}   ${selected.size} selected`.slice(0, width))];
@@ -147,6 +166,7 @@ export async function pickServices(cfg: Config, client: Client, tokens: string[]
     output.write("\x1b[?25h\x1b[?1049l");
   }
   const picks = parsePicks(client, [...selected]);
+  if (!dryRun) writeJson(lastFile(client), [...selected]);
   if (name) {
     savePreset(cfg, client, name, picks, original);
     output.write(`Saved preset. Run stand up ${client.name} ${name}\n`);

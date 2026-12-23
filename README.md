@@ -148,16 +148,28 @@ Check exits 0 when every selected repo is `included` or `no-branch` and at least
 
 ## Services
 
-Open the interactive picker in a terminal with `stand up acme -i`. It lists services by repo with their ports. Start with an empty selection or pass a preset or selector to preselect services.
+Open the interactive picker in a terminal with `stand up acme -i`. It lists services by repo with their ports. It opens with the services you confirmed last time for that client, or with the preset or selector you pass.
 
 ```sh
 stand up acme --interactive
 stand up acme billing -i         # adjust the billing preset for this run
 stand up acme api:db -i --build  # include db and rebuild selected Compose services
 stand up acme -i --dry-run       # preview without saving or starting
+stand up acme --from globex -i   # stop globex, then start your selection
 ```
 
 Use ↑ and ↓ to move, Space to toggle, Enter to start and Esc or Ctrl+C to cancel. Press S and enter a new name to save the selection as a client preset before startup. Esc returns from naming to selection. Existing presets stay unchanged. The saved preset remains available even if startup fails. Reuse it with `up`, `down`, `restart` or `logs`.
+
+### Switch between clients
+
+Two clients often use the same ports, so only one can run at a time. `--from` stops one client and starts another in a single command:
+
+```sh
+stand up acme --from globex --dry-run   # show what would stop and start
+stand up acme --from globex             # do it
+```
+
+Stand first checks that acme can start once globex's ports are free. If something else blocks it, or you cancel the picker, globex keeps running. Otherwise Stand stops what `stand down globex` would stop, checks again and starts acme. If globex can't be fully stopped, acme is not started. If acme fails after that, globex stays stopped.
 
 ### Direct service selection
 
@@ -193,7 +205,7 @@ stand check acme feat/invoices --into main --json
 
 `status --json` retains the original array of clients. Inspect each repo's `exists`, `serviceError` and service states. Status is a snapshot and can succeed with unhealthy services. Use doctor for a pass/fail setup check.
 
-`list`, `doctor`, `switch`, `install`, `sync`, `update`, `check` and `up` accept `--json` and emit a single object with `command`, `ok` and `items`. `check` adds `feature` and `into`. Each of its items has `status`, `verified`, `worktree`, `target`, `feature.local`, `feature.remote`, `feature.localVsRemote`, `migrations`, `checks`, `lastFetch`, `notes` and an optional `error`. Switch, install and up offer `--dry-run` and report `dryRun`. Restart supports `--timeout` only. Switch results include `stashOid` when work was saved. Usage errors return `{"ok":false,"error":"…"}` in JSON mode. Check the exit code as well. Zero means success, one signals an operational failure, and two indicates invalid usage or configuration. Logs can propagate the underlying command's exit code.
+`list`, `doctor`, `switch`, `install`, `sync`, `update`, `check` and `up` accept `--json` and emit a single object with `command`, `ok` and `items`. `check` adds `feature` and `into`. Each of its items has `status`, `verified`, `worktree`, `target`, `feature.local`, `feature.remote`, `feature.localVsRemote`, `migrations`, `checks`, `lastFetch`, `notes` and an optional `error`. Switch, install and up offer `--dry-run` and report `dryRun`. `up --from` adds `from`, with the client and its running services that Stand stops. Restart supports `--timeout` only. Switch results include `stashOid` when work was saved. Usage errors return `{"ok":false,"error":"…"}` in JSON mode. Check the exit code as well. Zero means success, one signals an operational failure, and two indicates invalid usage or configuration. Logs can propagate the underlying command's exit code.
 
 ## Develop
 

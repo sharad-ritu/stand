@@ -130,12 +130,15 @@ async function stopUnit(unit: string, name: string): Promise<boolean> {
 }
 
 /** Names the stand service or other process that holds a port. */
-async function whoHasPort(cfg: Config, port: number, units: Set<string>): Promise<string> {
+async function whoHasPort(cfg: Config, port: number, units: Set<string>, wanted: string): Promise<string> {
   for (const client of cfg.clients.values())
     for (const repo of client.repos.values())
       for (const svc of repo.services.values())
         if (svc.kind === "run" && svc.port === port && units.has(unitName(repo, svc.name)))
-          return `${client.name} ${label(repo, svc.name)} (started by stand)`;
+          return (
+            `${client.name} ${label(repo, svc.name)} (started by stand)` +
+            (client.name === wanted ? "" : `. Add --from ${client.name} to stop that client first`)
+          );
   return (await portOwner(port)) ?? "another process";
 }
 
@@ -341,13 +344,14 @@ type Step = { t: Target; item: UpItem };
 type ComposeGroup = { repo: Repo; steps: Step[]; before: ComposeRow[] };
 type Plan = { steps: Step[]; compose: ComposeGroup[]; mise?: string };
 
-/** Decides what `up` would do for every target without changing anything. */
-async function planUp(cfg: Config, list: Target[], build = false): Promise<Plan> {
+/** Decides what `up` would do for every target without changing anything. `freed` ports count as closed. */
+async function planUp(cfg: Config, list: Target[], build = false, freed = new Set<number>()): Promise<Plan> {
   const steps: Step[] = [];
   const compose: ComposeGroup[] = [];
   const claimed = new Map<number, string>();
   const units = list.some((t) => t.svc.kind === "run") ? await activeUnits() : new Set<string>();
   const mise = which("mise");
+  const busy = async (port: number) => !freed.has(port) && (await portOpen(port));
 
   const base = (t: Target): UpItem => ({
     client: t.repo.client,
@@ -387,7 +391,7 @@ async function planUp(cfg: Config, list: Target[], build = false): Promise<Plan>
       } else {
         for (const p of svc.ports) {
           if (claimed.has(p)) block(item, `wants :${p}, which ${claimed.get(p)} is about to use`);
-          else if (await portOpen(p)) block(item, `:${p} is in use by ${await whoHasPort(cfg, p, units)}`);
+          else if (await busy(p)) block(item, `:${p} is in use by ${await whoHasPort(cfg, p, units, repo.client)}`);
           if (item.action === "blocked") break;
         }
         if (item.action === "start")
@@ -416,7 +420,8 @@ async function planUp(cfg: Config, list: Target[], build = false): Promise<Plan>
     } else if (!which("systemd-run")) block(item, "systemd-run is missing from PATH");
     else if (!existsSync(t.repo.path)) block(item, `${tilde(t.repo.path)} does not exist`);
     else if (port && claimed.has(port)) block(item, `wants :${port}, which ${claimed.get(port)} is about to use`);
-    else if (port && (await portOpen(port))) block(item, `:${port} is in use by ${await whoHasPort(cfg, port, units)}`);
+    else if (port && (await busy(port)))
+      block(item, `:${port} is in use by ${await whoHasPort(cfg, port, units, t.repo.client)}`);
     else if (port) claimed.set(port, `${t.repo.client} ${label(t.repo, svc.name)}`);
   }
   return { steps, compose, mise };
@@ -440,20 +445,40 @@ export async function up(
   cfg: Config,
   list: Target[],
   timeoutSec: number,
-  options: PlanOptions & { build?: boolean } = { dryRun: false, json: false },
+  options: PlanOptions & { build?: boolean; from?: Client } = { dryRun: false, json: false },
 ): Promise<boolean> {
   const prev = toStderr;
   toStderr = options.json;
   try {
     let items: UpItem[] = [];
     let good = true;
+    const { from } = options;
+    // What a plain `stand down <from>` covers, and the part of it that is running now.
+    const leaving = from ? targets(from, [], "all") : [];
+    const stopping = list.length ? await ownedRunning(leaving) : [];
     if (!list.length) warn("Nothing to start: no services picked. Run stand list to see them.");
     else {
-      const plan = await planUp(cfg, list, options.build);
+      const ports = stopping.flatMap(({ svc }) => (svc.kind === "compose" ? svc.ports : (svc.port ?? [])));
+      let plan = await planUp(cfg, list, options.build, new Set(ports));
+      let mode = planMode(options, plan.steps.map((s) => s.item));
+      let stopped = true;
+      const kept = stopping.length && mode === "blocked" ? `, and ${from!.name} was left running` : "";
+      if (from && mode === "execute") {
+        stopped = await down(leaving);
+        // Plan again now that the ports are really free, or still held by something else.
+        plan = await planUp(cfg, list, options.build);
+        mode = planMode(options, plan.steps.map((s) => s.item));
+      }
       items = plan.steps.map((s) => s.item);
-      const mode = planMode(options, items);
-      if (mode === "execute") good = await execute(plan, timeoutSec);
+      if (!stopped) {
+        good = false;
+        const detail = `could not stop everything in ${from!.name}`;
+        fail(`Nothing was started: ${detail}.`);
+        for (const item of items) item.result = { status: "not-started", detail };
+      } else if (mode === "execute") good = await execute(plan, timeoutSec);
       else {
+        if (options.dryRun)
+          for (const t of stopping) say(`  ${yellow("stop")}  ${bold(`${t.repo.client} ${label(t.repo, t.svc.name)}`)}`);
         printPlan(plan);
         good = mode === "preview";
         if (mode === "blocked" && !options.dryRun)
@@ -465,10 +490,13 @@ export async function up(
                   ? { status: "already-running" }
                   : { status: "not-started", detail: "another service in this plan is blocked" };
         const fix = good ? "" : " Fix or leave out the blocked services.";
-        say(dim(`${options.dryRun ? "Dry run: nothing was started." : "Nothing was started."}${fix}`));
+        say(dim(`${options.dryRun ? "Dry run: nothing was started." : `Nothing was started${kept}.`}${fix}`));
       }
     }
-    if (options.json) printResult("up", good, items, options.dryRun);
+    if (options.json) {
+      const services = stopping.map((t) => label(t.repo, t.svc.name));
+      printResult("up", good, items, options.dryRun, from && { from: { client: from.name, services } });
+    }
     return good;
   } finally {
     toStderr = prev;
