@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { after, before, describe, test } from "node:test";
 
-import { commands } from "./fixture.ts";
+import { commands, fakeMise } from "./fixture.ts";
 
 const dir = mkdtempSync(join(tmpdir(), "stand-check-"));
 const { configFile, git, stand } = commands(dir);
@@ -91,6 +91,7 @@ before(() => {
   git(open, "fetch", "-q", "origin");
 
   makeRepo("plain");
+  fakeMise(dir);
 
   writeFileSync(
     configFile,
@@ -104,6 +105,8 @@ before(() => {
           ci: echo "green for $STAND_FEATURE into $STAND_TARGET"
           db: 'test -z "$STAND_MIGRATIONS"'
           broken: exit 7
+          tools: echo "$VIA_MISE"
+          untrusted: echo "mise ERROR config is not trusted" >&2; exit 1
       squashed: { base: main }
       picked: { base: main }
       open:
@@ -190,7 +193,7 @@ describe("check", () => {
     const skipped = check(["merged", "feat/x", "--into", "main"]);
     assert.deepEqual(
       skipped.items.merged.checks.map((c) => c.status),
-      ["not-run", "not-run", "not-run"],
+      Array(5).fill("not-run"),
     );
     const ran = check(["merged", "feat/x", "--into", "main", "--checks"]);
     const by = Object.fromEntries(ran.items.merged.checks.map((c) => [c.name, c]));
@@ -198,6 +201,8 @@ describe("check", () => {
     assert.equal(by.ci.detail, "green for feat/x into main");
     assert.equal(by.db.status, "fail");
     assert.equal(by.broken.status, "unknown");
+    assert.equal(by.tools.detail, "via mise");
+    assert.equal(by.untrusted.status, "unknown", "mise could not run the check");
     assert.equal(ran.code, 0, "checks are reported but do not change the Git verdict");
   });
 

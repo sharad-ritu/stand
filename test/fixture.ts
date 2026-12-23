@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
+import { writeFileSync } from "node:fs";
 import { join } from "node:path";
 
 const cli = join(import.meta.dirname, "..", "src", "cli.ts");
@@ -33,4 +34,13 @@ export function commands(dir: string) {
   }
   const git = (cwd: string, ...args: string[]) => execFileSync("git", args, { cwd, env, encoding: "utf8" }).trim();
   return { configFile, git, stand };
+}
+
+/** Stands in for mise so installers resolve to the fakes in `dir`, and shows that they went through mise exec. */
+export function fakeMise(dir: string) {
+  writeFileSync(join(dir, "mise"), `#!/bin/sh
+[ "$1 $2" = "exec --" ] || exit 9
+shift 2
+VIA_MISE="via mise" exec "$@"
+`, { mode: 0o755 });
 }

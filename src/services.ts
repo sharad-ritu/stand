@@ -3,7 +3,7 @@ import { existsSync, mkdirSync, readFileSync, readlinkSync, renameSync, writeFil
 import { connect } from "node:net";
 import { homedir } from "node:os";
 import { join } from "node:path";
-import type { Client, ComposeService, Config, Pick, Repo, Service } from "./config.ts";
+import type { Client, ComposeService, Config, Pick, Repo, RunService, Service } from "./config.ts";
 import {
   type OwnedContainer,
   addContainers,
@@ -476,13 +476,16 @@ export async function up(
 }
 
 async function execute(plan: Plan, timeoutSec: number): Promise<boolean> {
-  const waits: Promise<void>[] = [];
+  const composeWaits = new Map<Repo, Promise<void>[]>();
+  const waitFor = (repo: Repo, steps: Step[]) =>
+    composeWaits.set(repo, [...(composeWaits.get(repo) ?? []), waitCompose(repo, steps, timeoutSec, setResult)]);
   const setResult = (item: UpItem, status: UpStatus, detail?: string, elapsedMs?: number) =>
     (item.result = { status, ...(detail ? { detail } : {}), ...(elapsedMs !== undefined ? { elapsedMs } : {}) });
+  let good = true;
 
   for (const g of plan.compose) {
     const existing = g.steps.filter((s) => s.item.action === "skip");
-    if (existing.length) waits.push(waitCompose(g.repo, existing, timeoutSec, setResult));
+    if (existing.length) waitFor(g.repo, existing);
     const start = g.steps.filter((s) => s.item.action === "start");
     if (!start.length) continue;
     const names = start.map((s) => s.t.svc.name);
@@ -511,8 +514,14 @@ async function execute(plan: Plan, timeoutSec: number): Promise<boolean> {
     // Record what came up even when compose failed part way, so down can clean up after it.
     const after = await recordStarted(g);
     if (code !== 0) {
+      good = false;
       fail(`${bold(g.repo.name)} docker compose exited with ${code}`);
-      for (const s of start) setResult(s.item, "failed", `docker compose up exited with ${code}`);
+      // Some containers may have started anyway. Wait for those as usual.
+      const up = typeof after === "string" ? [] : after.filter(isRunning).map((row) => row.Service);
+      const alive = start.filter((s) => up.includes(s.t.svc.name));
+      if (alive.length) waitFor(g.repo, alive);
+      for (const s of start)
+        if (!alive.includes(s)) setResult(s.item, "failed", `docker compose up exited with ${code}`);
       continue;
     }
     if (typeof after === "string") {
@@ -522,68 +531,82 @@ async function execute(plan: Plan, timeoutSec: number): Promise<boolean> {
       continue;
     }
     ok(`${bold(g.repo.name)} containers started: ${names.join(", ")}`);
-    waits.push(waitCompose(g.repo, start, timeoutSec, setResult));
+    waitFor(g.repo, start);
   }
 
-  const started: Step[] = [];
-  for (const s of plan.steps) {
-    if (s.t.svc.kind !== "run") continue;
-    const { item, t } = s;
-    const name = bold(label(t.repo, t.svc.name));
-    if (item.action === "skip") {
-      if (item.port) waits.push(waitRun(s, timeoutSec, setResult));
-      else {
-        ok(`${name} already running`);
-        setResult(item, "already-running");
+  // Run services often need their own repo's containers, so start them once those have settled. A failed container
+  // is reported but doesn't hold them back: Stand can't tell which containers a run service really needs.
+  const runs = plan.steps.filter((s) => s.t.svc.kind === "run");
+  const starting = runs.filter((s) => s.item.action === "start").length;
+  if (starting) say(dim(`waiting for ${plural(starting, "service")}…`));
+  await Promise.all([
+    ...[...composeWaits.values()].flat(),
+    ...runs.map(async (s) => {
+      const { item, t } = s;
+      if (item.action === "skip") {
+        if (item.port) return waitRun(s, timeoutSec, setResult);
+        ok(`${bold(label(t.repo, t.svc.name))} already running`);
+        return setResult(item, "already-running");
       }
-      continue;
-    }
-    const log = item.log!;
-    mkdirSync(join(stateDir(), "logs"), { recursive: true });
-    if (existsSync(log)) renameSync(log, log + ".1");
-    writeFileSync(log, `--- stand: ${label(t.repo, t.svc.name)}  (${new Date().toISOString()})\n`, { mode: 0o600 });
-    // A failed unit with the same name would make systemd-run refuse.
-    await run("systemctl", ["--user", "reset-failed", item.unit!]);
-    const r = await run("systemd-run", [
-      "--user",
-      "--quiet",
-      "--collect",
-      `--unit=${item.unit}`,
-      `--description=stand ${t.repo.client} ${label(t.repo, t.svc.name)}`,
-      `--working-directory=${t.repo.path}`,
-      `--property=StandardOutput=append:${log}`,
-      `--property=StandardError=append:${log}`,
-      "--property=TimeoutStopSec=15",
-      `--setenv=PATH=${process.env.PATH ?? ""}`,
-      `--setenv=HOME=${homedir()}`,
-      ...(plan.mise ? [plan.mise, "exec", "--"] : []),
-      "sh",
-      "-c",
-      s.t.svc.run,
-    ]);
-    if (r.code !== 0) {
-      const why = firstLine(r, `systemd-run exited with ${r.code}`);
-      fail(`${name} systemd-run failed: ${why}`);
-      setResult(item, "failed", `systemd-run failed: ${why}`);
-      continue;
-    }
-    recordUnit({
-      unit: item.unit!,
-      client: t.repo.client,
-      repo: t.repo.name,
-      service: t.svc.name,
-      invocation: await invocation(item.unit!),
-      startedAt: new Date().toISOString(),
-    });
-    started.push(s);
-  }
-
-  if (started.length) say(dim(`waiting for ${plural(started.length, "service")}…`));
-  for (const s of started) waits.push(waitRun(s, timeoutSec, setResult));
-  await Promise.all(waits);
-  return plan.steps.every(
-    (s) => s.item.result && ["ready", "running", "already-running"].includes(s.item.result.status),
+      await Promise.all(composeWaits.get(t.repo) ?? []);
+      try {
+        if (await startRun(s, plan.mise, setResult)) await waitRun(s, timeoutSec, setResult);
+      } catch (error) {
+        // Keep one service's error, such as an unwritable log, from ending up while others are still starting.
+        const why = error instanceof Error ? error.message : String(error);
+        fail(`${bold(label(t.repo, t.svc.name))} ${why}`);
+        setResult(item, "failed", why);
+      }
+    }),
+  ]);
+  return (
+    good &&
+    plan.steps.every((s) => s.item.result && ["ready", "running", "already-running"].includes(s.item.result.status))
   );
+}
+
+/** Starts a run service as a transient systemd unit and records it. */
+async function startRun({ t, item }: Step, mise: string | undefined, setResult: SetResult): Promise<boolean> {
+  const svc = t.svc as RunService;
+  const log = item.log!;
+  mkdirSync(join(stateDir(), "logs"), { recursive: true });
+  if (existsSync(log)) renameSync(log, log + ".1");
+  writeFileSync(log, `--- stand: ${label(t.repo, svc.name)}  (${new Date().toISOString()})\n`, { mode: 0o600 });
+  // A failed unit with the same name would make systemd-run refuse.
+  await run("systemctl", ["--user", "reset-failed", item.unit!]);
+  const r = await run("systemd-run", [
+    "--user",
+    "--quiet",
+    "--collect",
+    `--unit=${item.unit}`,
+    `--description=stand ${t.repo.client} ${label(t.repo, svc.name)}`,
+    `--working-directory=${t.repo.path}`,
+    `--property=StandardOutput=append:${log}`,
+    `--property=StandardError=append:${log}`,
+    "--property=TimeoutStopSec=15",
+    `--setenv=PATH=${process.env.PATH ?? ""}`,
+    `--setenv=HOME=${homedir()}`,
+    ...(mise ? [mise, "exec", "--"] : []),
+    "sh",
+    "-c",
+    // systemd expands ${VAR} and turns $$ into $, so double every $ to hand the shell the original command.
+    svc.run.replaceAll("$", () => "$$"),
+  ]);
+  if (r.code !== 0) {
+    const why = firstLine(r, `systemd-run exited with ${r.code}`);
+    fail(`${bold(label(t.repo, svc.name))} systemd-run failed: ${why}`);
+    setResult(item, "failed", `systemd-run failed: ${why}`);
+    return false;
+  }
+  recordUnit({
+    unit: item.unit!,
+    client: t.repo.client,
+    repo: t.repo.name,
+    service: svc.name,
+    invocation: await invocation(item.unit!),
+    startedAt: new Date().toISOString(),
+  });
+  return true;
 }
 
 /** Records containers that are running now but whose service had no running container before `up`. */

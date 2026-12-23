@@ -34,13 +34,15 @@ type Container = {
   state: string;
   startedAt?: string;
   health?: string;
+  /** Reports "starting" until this time in milliseconds, then "healthy". */
+  readyAt?: number;
   exitCode?: number;
 };
 type DockerState = {
   mode: "ok" | "down" | "denied";
   projects: Record<string, string>;
   deps: Record<string, string[]>;
-  behavior: Record<string, "exit" | "unhealthy" | "healthy">;
+  behavior: Record<string, "exit" | "unhealthy" | "healthy" | "slow" | "error">;
   garbagePs?: boolean;
   containers: Container[];
   seq: number;
@@ -71,22 +73,26 @@ if (args[0] === "compose") {
     if (s.garbagePs) { console.log("<html>not json</html>"); exit(0); }
     for (const c of mine)
       console.log(JSON.stringify({ ID: c.id.slice(0, 12), Name: project + "-" + c.service + "-1", Project: project,
-        Service: c.service, State: c.state, Health: c.health ?? "", ExitCode: c.exitCode ?? 0 }));
+        Service: c.service, State: c.state, Health: c.readyAt ? (Date.now() < c.readyAt ? "starting" : "healthy") : (c.health ?? ""), ExitCode: c.exitCode ?? 0 }));
     exit(0);
   }
   if (sub === "up") {
     const want = []; const add = (n) => { for (const d of s.deps[n] ?? []) add(d); if (!want.includes(n)) want.push(n); };
     rest.filter((a) => !a.startsWith("-")).forEach(add);
+    let failed = false;
     for (const n of want) {
       if (!rest.includes("--build") && mine.some((c) => c.service === n && c.state === "running")) continue;
       for (const c of mine) if (c.service === n) c.state = "removed";
       s.containers = s.containers.filter((c) => c.state !== "removed");
       const id = (++s.seq).toString(16).padStart(8, "0") + "f".repeat(56);
       const b = s.behavior[n];
+      if (b === "error") { failed = true; continue; }
       s.containers.push(b === "exit" ? { id, project, service: n, state: "exited", exitCode: 3 }
-        : { id, project, service: n, state: "running", health: b === "unhealthy" ? "unhealthy" : b === "healthy" ? "healthy" : undefined });
+        : { id, project, service: n, state: "running", health: b === "unhealthy" ? "unhealthy" : b === "healthy" ? "healthy" : undefined,
+            readyAt: b === "slow" ? Date.now() + 3000 : undefined });
       console.log("Container " + project + "-" + n + "-1 Started");
     }
+    if (failed) exit(1, "Error response from daemon");
     exit(0);
   }
   if (sub === "stop") { for (const c of mine) if (!rest.length || rest.includes(c.service)) c.state = "exited"; exit(0); }
@@ -608,6 +614,87 @@ describe("run services", needsSystemd, () => {
     assert.equal(doc.ok, true);
     assert.equal(doc.items[0].result.status, "ready");
     assert.equal(doc.items[0].result.detail, `http://localhost:${port}`);
+  });
+
+  test("a run service waits for its own repo's containers, and other repos don't", () => {
+    const stamp = `run: "date +%s%3N > started; sleep 60"`;
+    const fx = fixture(
+      `app:\n  base: main\n  compose: true\n  up: [redis, srv]\n  services:\n    srv: { ${stamp} }\n` +
+        `ui:\n  base: main\n  services:\n    dev: { ${stamp} }`,
+      { behavior: { redis: "slow" } },
+      { ...composeFiles(), "ui/README": "x" },
+    );
+    const r = fx.run(["up"], { json: true });
+    fx.run(["down"]);
+    assert.equal(r.code, 0, r.out);
+    const readyAt = fx.docker().containers.find((c) => c.service === "redis")!.readyAt!;
+    const started = (repo: string) => Number(readFileSync(join(fx.dir, repo, "started"), "utf8"));
+    assert.ok(started("app") >= readyAt, "app:srv started before redis was healthy");
+    assert.ok(started("ui") < readyAt, "ui:dev waited for another repo's containers");
+  });
+
+  test("a failed container is reported without holding back the repo's run services", () => {
+    const fx = fixture(
+      `app:\n  base: main\n  compose: true\n  up: [redis, srv]\n  services:\n    srv: { run: "sleep 60" }`,
+      { behavior: { redis: "unhealthy" } },
+      composeFiles(),
+    );
+    const r = fx.run(["up"], { json: true });
+    fx.run(["down"]);
+    assert.equal(r.code, 1, r.out);
+    assert.deepEqual(
+      JSON.parse(r.stdout).items.map((i: UpItem) => i.result?.status),
+      ["failed", "running"],
+    );
+  });
+
+  test("containers that started despite a compose error are still waited for", () => {
+    const fx = fixture(
+      `app:\n  base: main\n  compose: true\n  up: [redis, worker, srv]\n  services:\n    srv: { run: "date +%s%3N > started; sleep 60" }`,
+      { behavior: { redis: "slow", worker: "error" } },
+      composeFiles(),
+    );
+    const r = fx.run(["up"], { json: true });
+    fx.run(["down"]);
+    assert.equal(r.code, 1, r.out);
+    assert.deepEqual(
+      JSON.parse(r.stdout).items.map((i: UpItem) => i.result?.status),
+      ["ready", "failed", "running"],
+    );
+    const readyAt = fx.docker().containers.find((c) => c.service === "redis")!.readyAt!;
+    assert.ok(Number(readFileSync(join(fx.dir, "app", "started"), "utf8")) >= readyAt);
+  });
+
+  test("an error starting one service leaves the others and the JSON intact", () => {
+    const fx = fixture(
+      `app:\n  base: main\n  services:\n    bad: { run: "sleep 60" }\n    srv: { run: "sleep 60" }`,
+      {},
+      { "app/README": "x" },
+    );
+    // Rotating bad's log fails because its destination is a folder.
+    const log = join(fx.dir, "state", "stand", "logs", `${client}-app-bad.log`);
+    mkdirSync(`${log}.1`, { recursive: true });
+    writeFileSync(log, "old");
+    const r = fx.run(["up"], { json: true });
+    fx.run(["down"]);
+    assert.equal(r.code, 1, r.out);
+    assert.deepEqual(
+      JSON.parse(r.stdout).items.map((i: UpItem) => i.result?.status),
+      ["failed", "running"],
+    );
+  });
+
+  test("shell variables in a run command reach the shell unexpanded", () => {
+    const fx = fixture(
+      `app:\n  base: main\n  services:\n    srv: { run: 'x=hello; echo "value=[\${x}] pid=[$$]"; sleep 60' }`,
+      {},
+      { "app/README": "x" },
+    );
+    const up = fx.run(["up"]);
+    const logs = fx.run(["logs"]);
+    fx.run(["down"]);
+    assert.equal(up.code, 0, up.out);
+    assert.match(logs.out, /value=\[hello\] pid=\[\d+\]/);
   });
 
   test("systemd unavailable is reported by up, down and status instead of looking stopped", () => {

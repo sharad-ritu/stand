@@ -1,7 +1,7 @@
 import { basename, dirname, join } from "node:path";
 import { lstatSync, realpathSync } from "node:fs";
 import type { Repo } from "./config.ts";
-import { attach, type Result } from "./sh.ts";
+import { attach, type Result, which } from "./sh.ts";
 import { fail, ok, tilde } from "./ui.ts";
 
 const LOCKFILES = new Map([
@@ -32,8 +32,10 @@ export function planInstalls(repo: Repo, files: Result): InstallPlan {
 
 export async function runInstalls(plan: InstallPlan, json: boolean): Promise<boolean> {
   let good = !plan.error;
+  // Stand itself runs on Node 26. mise exec restores the versions the repo pins, as it does for services.
+  const mise = which("mise");
   for (const task of plan.tasks) {
-    const [cmd, ...args] = task.command.split(" ");
+    const [cmd, ...args] = [...(mise ? [mise, "exec", "--"] : []), ...task.command.split(" ")];
     const label = `${task.command} in ${tilde(task.cwd)}`;
     if (!json) console.log(label);
     task.code = await attach(cmd, args, task.cwd, json ? 2 : "inherit");

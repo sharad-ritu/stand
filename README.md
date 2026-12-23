@@ -103,7 +103,7 @@ stand install acme web                      # only web
 stand switch acme feat/invoices --install   # only changed lockfiles
 ```
 
-Stand runs the matching command in each tracked lockfile's directory, including nested services. It recognizes `pnpm-lock.yaml`, `package-lock.json`, `yarn.lock` and `pubspec.lock` for pnpm, npm, Yarn and Flutter respectively. Repos without supported lockfiles are skipped. Installers can run project scripts, so use these commands on trusted branches.
+Stand runs the matching command in each tracked lockfile's directory, including nested services. It recognizes `pnpm-lock.yaml`, `package-lock.json`, `yarn.lock` and `pubspec.lock` for pnpm, npm, Yarn and Flutter respectively. Repos without supported lockfiles are skipped. Installers run through `mise exec`, so each one uses the tool versions its directory pins. Without mise they use your PATH. Installers can run project scripts, so use these commands on trusted branches.
 
 With `--install`, all checkouts must succeed before installation starts. Stand skips unchanged repos and deleted lockfiles. Switching to the branch you're already on won't repeat an install. Use `stand install` to retry. An install failure returns a nonzero exit code and leaves completed checkouts in place. With `--json`, installer output goes to stderr.
 
@@ -131,7 +131,7 @@ A squash merge followed by later edits to the same files reads as `missing`. Unc
 
 When feature refs differ, the counts and migration files use the ref with the worse status, preferring local on a tie. The report names this ref. Migration signals list the files the feature adds or changes that match `migrations`, a list of globs per repo. By default Stand matches files under `migrations/`, `migration/`, `migrate/` or `alembic/versions/`. For an included feature, Stand measures from the merge commit or the repo's base branch. When it cannot tell where the feature started, as after a fast-forward merge, `since` is null. `missingInTarget` lists migration files that are absent from the target tree. A file in the tree does not mean the migration was applied.
 
-To report applied migrations, CI or similar, add trusted read-only commands under the repo's `checks`. They run only with `--checks`, in the repo folder, with a 30-second timeout. Exit 0 reports `pass`, exit 1 reports `fail`, and any other exit, timeout or missing tool reports `unknown`. Without `--checks` they show as `not-run`. Checks never change the Git verdict or the exit code.
+To report applied migrations, CI or similar, add trusted read-only commands under the repo's `checks`. They run only with `--checks`, in the repo folder through `mise exec`, with a 30-second timeout. Exit 0 reports `pass`, exit 1 reports `fail`, and any other exit, timeout or missing tool reports `unknown`. Without `--checks` they show as `not-run`. Checks never change the Git verdict or the exit code.
 
 ```yaml
       api:
@@ -173,7 +173,8 @@ stand down --all
 Run services use transient systemd user units and `mise exec` in each repo. Logs live under `$XDG_STATE_HOME/stand/logs` (default `~/.local/state/stand/logs`). Stand checks configured ports on IPv4 and IPv6 loopback. A TCP connection confirms a listener. Application health may require a separate check. Without a port, Stand can only check process liveness.
 
 - `up` plans the full selection first. A known blocker such as a busy port prevents any start. A dry run inspects ports and backend state without starting services, rotating logs or writing ownership records. Runtime failures can still leave some services running.
-- Stand waits for readiness, including on a repeated `up`. The default timeout is 120 seconds. A timeout returns a failure and leaves the process available for debugging. An active unit with a closed port shows as `not-listening`. Use `logs` to investigate and `down` to stop it.
+- `up` runs `docker compose up` for each repo first, including any builds. Run services then start once the Compose services selected in the same repo are ready, have failed or have timed out. They don't wait for another repo's containers to become ready.
+- Stand waits for readiness, including on a repeated `up`. The default timeout is 120 seconds for each service, counted from when it starts. A timeout returns a failure and leaves the process available for debugging. An active unit with a closed port shows as `not-listening`. Use `logs` to investigate and `down` to stop it.
 - `up --build` uses `docker compose up -d --build` for selected Compose services, even when already running. Compose can recreate containers, including dependencies. Run services keep their usual startup behavior. Use `--dry-run` to preview the selection.
 - By default Compose starts selected services with their dependencies using `--no-recreate` to preserve existing containers. Recreate explicitly with Docker Compose when changing container definitions. Stand checks container state, available health checks and simple published TCP ports on selected services. It tracks newly running containers by project, service and ID, including newly started dependencies. It never issues a whole-project stop.
 - A bare `down acme` or `down acme api` stops the selected Stand units and recorded containers. **Naming a service explicitly**, including through a preset, authorizes stopping that service even if it was started independently. Dependencies outside that selection keep running. Bare restart uses the running Stand services per repo, or the configured defaults when none are running.

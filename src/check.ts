@@ -2,7 +2,7 @@ import { statSync } from "node:fs";
 import { join, matchesGlob } from "node:path";
 import type { Repo } from "./config.ts";
 import { git, isRoot, repoState } from "./git.ts";
-import { run } from "./sh.ts";
+import { run, which } from "./sh.ts";
 import { bold, cyan, dim, green, red, table, yellow } from "./ui.ts";
 
 /** Best first. A repo reports the worst status among its local and origin feature refs. */
@@ -167,9 +167,15 @@ async function lastFetch(repo: Repo): Promise<string | null> {
 
 /** Exit 0 passes, 1 fails, anything else (including a timeout or missing tool) is unknown. */
 async function runCheck(repo: Repo, name: string, command: string, env: Record<string, string>): Promise<CheckResult> {
-  const r = await run("sh", ["-c", command], { cwd: repo.path, env: { ...process.env, ...env }, timeoutMs: 30_000 });
+  // Like services and installs, use the tool versions the repo pins and not Stand's own Node.
+  const mise = which("mise");
+  const [cmd, ...args] = [...(mise ? [mise, "exec", "--"] : []), "sh", "-c", command];
+  const timeoutMs = 30_000;
+  const r = await run(cmd, args, { cwd: repo.path, env: { ...process.env, ...env }, timeoutMs });
+  // Neither a timeout nor mise failing to start says anything about the check itself.
+  const unanswered = r.stderr === `${cmd} timed out after ${timeoutMs}ms` || /^mise ERROR/m.test(r.stderr);
   const detail = (r.stdout.trim() || r.stderr.trim()).split("\n")[0]?.slice(0, 200) || null;
-  return { name, status: r.code === 0 ? "pass" : r.code === 1 && !r.stderr.startsWith("sh timed out after ") ? "fail" : "unknown", detail };
+  return { name, status: r.code === 0 ? "pass" : r.code === 1 && !unanswered ? "fail" : "unknown", detail };
 }
 
 export async function checkRepo(repo: Repo, feature: string, into: string | undefined, runChecks: boolean): Promise<CheckItem> {

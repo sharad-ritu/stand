@@ -3,7 +3,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
-import { commands } from "./fixture.ts";
+import { commands, fakeMise } from "./fixture.ts";
 
 test("install targets tracked lockfile directories and switch installs only changes", (t) => {
   const dir = mkdtempSync(join(tmpdir(), "stand-install-"));
@@ -17,10 +17,11 @@ test("install targets tracked lockfile directories and switch installs only chan
       web: { base: main }
 `);
   const log = join(dir, "calls");
+  fakeMise(dir);
   for (const cmd of ["pnpm", "npm", "flutter", "yarn"]) {
     writeFileSync(join(dir, cmd), `#!/bin/sh
 echo "installer output"
-echo "$PWD ${cmd} $*" >> "${log}"
+echo "$PWD ${cmd} $* $VIA_MISE" >> "${log}"
 if [ -f "${dir}/fail" ]; then exit 7; fi
 `, { mode: 0o755 });
   }
@@ -56,10 +57,10 @@ if [ -f "${dir}/fail" ]; then exit 7; fi
   assert.equal(switched.code, 0, switched.out);
   assert.equal(JSON.parse(switched.stdout).items[0].dependencies.tasks[0].code, 0);
   assert.equal(stand(["switch", "demo", "feature", "--install"]).code, 0);
-  assert.equal(readFileSync(log, "utf8"), `${nested} pnpm install\n`);
+  assert.equal(readFileSync(log, "utf8"), `${nested} pnpm install via mise\n`);
   const install = stand(["install", "demo", "web"]);
   assert.equal(install.code, 0, install.out);
-  assert.equal(readFileSync(log, "utf8"), `${nested} pnpm install\n${web} npm install\n`);
+  assert.equal(readFileSync(log, "utf8"), `${nested} pnpm install via mise\n${web} npm install via mise\n`);
   writeFileSync(join(dir, "fail"), "");
   const failed = stand(["switch", "demo", "--base", "--install", "--json"]);
   assert.equal(failed.code, 1, failed.out);
@@ -81,6 +82,7 @@ test("switch --sync installs the final diff once, sync follows upstream, update 
       app: { base: main }
 `);
   const log = join(dir, "calls");
+  fakeMise(dir);
   writeFileSync(join(dir, "pnpm"), `#!/bin/sh
 cat pnpm-lock.yaml >> "${log}"
 `, { mode: 0o755 });
