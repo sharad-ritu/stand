@@ -17,6 +17,15 @@ stand up globex --from acme                        # stop acme, start globex
 
 ## Set up
 
+**With a coding agent:** paste this into Claude Code, Codex, Cursor or a similar tool. It finds your repos, writes the config with you and asks before changing your files.
+
+```text
+Set up Stand for me. Clone https://github.com/sharad-ritu/stand to ~/.local/share/stand
+(ask me first if you'd put it elsewhere), then follow INSTALL.md in it step by step.
+```
+
+**By hand:** follow the four steps below.
+
 ### 1. Install
 
 You need Git, [mise](https://mise.jdx.dev), pnpm, and systemd for background services. Docker with Compose is only needed for repos that use it. From this checkout, with `~/.local/bin` on your PATH:
@@ -144,7 +153,10 @@ The message names the process. If it belongs to another client, add `--from <cli
 The service started, but its port never opened. It is still running, so look at `stand logs acme api:server`. If it is just slow, use `--timeout 300`. If it listens on another port, correct `port` in the config.
 
 **`stopped right after starting`**
-The last lines of its log are printed below the message. If dependencies are missing, run `stand install acme api`.
+The last lines of its log are printed below the message.
+
+- `Cannot find module`, or a missing tool that the repo itself installs, such as `vite: not found`: run `stand install acme api`. If the repo has no lockfile, install it the way its README says.
+- `pnpm: not found` or similar: the tool is neither on your PATH nor managed by mise for that repo. Shell functions and aliases, such as nvm's, don't count. Install it with `mise use -g pnpm`, or pin it in the repo.
 
 **It works in my terminal but not in Stand**
 Services don't see variables exported in your shell, only `PATH`, `HOME` and what your systemd user session has. Put the others in the command, such as `run: API_ENV=local pnpm dev`, or in the repo's own env file.
@@ -168,6 +180,8 @@ This is only a reminder. If a repo always follows its own branches, set [`branch
 Stand leaves containers it didn't start. Name the service to stop it anyway: `stand down acme api:db`.
 
 ## Develop
+
+[AGENTS.md](AGENTS.md) covers the rules to keep when changing Stand, for people and agents alike.
 
 ```sh
 pnpm typecheck
