@@ -326,7 +326,7 @@ function upstreamCell(s: RepoState): string {
 
 /** Warns when repos of one client sit on different non-base branches. */
 function mismatch(rows: { repo: Repo; state: RepoState }[]): string | undefined {
-  const feature = rows.filter((r) => r.state.exists && !r.state.detached && r.state.branch !== r.repo.base);
+  const feature = rows.filter((r) => r.repo.branchWarning && r.state.exists && !r.state.detached && r.state.branch !== r.repo.base);
   const branches = new Set(feature.map((r) => r.state.branch));
   if (branches.size < 2) return undefined;
   return `Repos are on different branches: ${feature.map((r) => `${r.repo.name}=${r.state.branch}`).join(", ")}`;
@@ -393,6 +393,7 @@ stand() {
 _stand() {
   local -a items
   items=("\${(@f)$(command stand __complete -- "\${(@)words[2,CURRENT-1]}" 2>/dev/null)}")
+  [[ "$PREFIX" == -* ]] || items=("\${(@)items:#-*}")
   compadd -- "\${items[@]}"
 }
 (( $+functions[compdef] )) && compdef _stand stand`;
@@ -400,35 +401,57 @@ _stand() {
 
 const COMMANDS = ["status", "st", "update", "doctor", "switch", "install", "check", "sync", "up", "down", "restart", "logs", "list", "cd", "path", "help"];
 
+/** Everything that can follow `words`, flags included. The shell filters by what has been typed so far. */
 async function complete(cfg: Config, words: string[]): Promise<string[]> {
   if (words.length === 0) return COMMANDS;
-  const [cmd, ...rest] = words;
-  if (!cmd || !COMMANDS.includes(cmd) || cmd === "help") return [];
-  if (cmd === "up" && rest.at(-1) === "--from") return [...cfg.clients.keys()];
-  const named = rest[0] && cfg.clients.get(rest[0]);
-  const client = named || locate(cfg).client;
-  const out: string[] = [];
-  if (rest.length === 0) out.push(...cfg.clients.keys());
-  if (!client || cmd === "list") return out;
-  if ((cmd === "cd" || cmd === "path") && rest.length > (named ? 1 : 0)) return out;
+  const [typed, ...rest] = words;
+  if (!COMMANDS.includes(typed) || typed === "help") return [];
+  const cmd = typed === "st" ? "status" : typed;
 
-  out.push(...client.repos.keys());
+  const picked: string[] = [];
+  const used = new Set<string>();
+  let awaiting: string | undefined; // the option whose value comes next
+  for (const word of rest) {
+    if (awaiting) awaiting = undefined;
+    else if (word.startsWith("-")) {
+      const name = { "-i": "interactive", "-n": "lines" }[word] ?? word.replace(/^--/, "").split("=")[0];
+      used.add(name);
+      if (["into", "from", "timeout", "lines"].includes(name) && !word.includes("=")) awaiting = name;
+    } else picked.push(word);
+  }
+  const named = cfg.clients.get(picked[0]);
+  const client = named ?? locate(cfg).client;
+  if (awaiting === "from") return [...cfg.clients.keys()].filter((name) => name !== client?.name);
+  if (awaiting && awaiting !== "into") return [];
+
+  const selectors = picked.slice(named ? 1 : 0);
+  const chosen = client ? selectors.flatMap((s) => [...(client.presets.get(s)?.keys() ?? [s])]) : [];
+  const repos = client ? [...client.repos.values()] : [];
+  async function branches() {
+    // Only the repos already named, or all of them. Origin's branches are as of the last fetch.
+    const some = repos.filter((r) => chosen.includes(r.name));
+    const args = ["for-each-ref", "--format=%(refname)", "refs/heads", "refs/remotes/origin"];
+    const refs = await Promise.all((some.length ? some : repos).map((r) => run("git", ["-C", r.path, ...args])));
+    const names = refs.flatMap((r) => r.stdout.split("\n")).map((r) => r.replace(/^refs\/(heads|remotes\/origin)\//, ""));
+    return [...new Set(names)].filter((name) => name && name !== "HEAD");
+  }
+  if (awaiting === "into") return branches();
+
+  const out = (flags.get(cmd) ?? []).filter((f) => !used.has(f)).map((f) => (f === "lines" ? "-n" : `--${f}`));
+  if (used.has("all")) return out;
+  if (!picked.length) out.push(...cfg.clients.keys());
+  if (!client || cmd === "list") return out;
+  if (cmd === "cd" || cmd === "path") return selectors.length ? out : [...out, ...client.repos.keys()];
+
+  out.push(...client.repos.keys(), ...client.presets.keys());
   if (["up", "down", "restart", "logs"].includes(cmd)) {
-    out.push(...client.presets.keys());
-    for (const repo of client.repos.values()) {
+    for (const repo of repos) {
       serviceProblem(repo);
       for (const s of repo.services.keys()) out.push(`${repo.name}:${s}`);
     }
   }
-  if (cmd === "switch" || cmd === "check") {
-    const branches = await Promise.all(
-      [...client.repos.values()].map((r) =>
-        run("git", ["-C", r.path, "for-each-ref", "--format=%(refname:short)", "refs/heads"]),
-      ),
-    );
-    out.push(...new Set(branches.flatMap((b) => b.stdout.split("\n").filter(Boolean))));
-  }
-  return out;
+  if (cmd === "check" || (cmd === "switch" && !used.has("base"))) out.push(...(await branches()));
+  return [...new Set(out)].filter((item) => !selectors.includes(item));
 }
 
 const argv = process.argv.slice(2);

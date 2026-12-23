@@ -25,7 +25,7 @@ ln -s "$PWD/bin/stand" ~/.local/bin/stand
 stand help
 ```
 
-For `stand cd` and completion, add `eval "$(stand shell-init zsh)"` to `~/.zshrc` after `compinit`. Other shells can use `cd "$(stand path acme api)"`.
+For `stand cd` and completion, add `eval "$(stand shell-init zsh)"` to `~/.zshrc` after `compinit`. Completion suggests clients, repos, presets, services and branches, including branches seen on origin at the last fetch. Type `-` first for options. Other shells can use `cd "$(stand path acme api)"`.
 
 ## Configure
 
@@ -58,6 +58,7 @@ clients:
 
 - Relative client roots start at the config directory. Each repo defaults to a folder of the same name under its root. Point each path at a distinct Git worktree root.
 - Each repo needs a `base`, the branch that `switch --base` returns to and `update` merges from. This is usually the default branch on origin. Stand does not detect it or notice when it changes. Services are optional. A `run` command runs in that repo. Its optional TCP port must be an integer from 1 through 65535.
+- `status` warns when a client's repos are on different non-base branches. Set `branchWarning: false` on a repo that follows its own branches, such as a mobile app, to leave it out of that comparison. Its branch is still shown.
 - Use `compose: true` for `docker-compose.yaml` or specify a path relative to the repo. The example assumes the Compose file defines `db`. Stand discovers names and simple published ports from the YAML on the current branch. Docker Compose handles the actual project configuration.
 - Omit `up` to start every defined service by default. Use `up: []` for explicit starts only. Presets group nonempty service lists across repos.
 

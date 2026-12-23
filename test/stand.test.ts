@@ -2,7 +2,7 @@
 // Run with: pnpm test
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -116,6 +116,35 @@ describe("switch", () => {
     assert.doesNotMatch(stand(["status", client]).out, /different branches/);
     git(join(dir, "work", "web"), "switch", "-qc", "other");
     assert.match(stand(["status", client]).out, /different branches: api=feat\/x, web=other/);
+    const config = readFileSync(configFile, "utf8");
+    try {
+      writeFileSync(configFile, config.replace("      web:\n", "      web:\n        branchWarning: false\n"));
+      const quiet = stand(["status", client]).out;
+      assert.doesNotMatch(quiet, /different branches/);
+      assert.match(quiet, /web\s+other/, "the branch itself is still shown");
+      writeFileSync(configFile, config.replace("      web:\n", "      web:\n        branchWarning: nope\n"));
+      assert.match(stand(["status", client]).out, /branchWarning must be true or false/);
+    } finally {
+      writeFileSync(configFile, config);
+    }
+  });
+
+  test("completion offers what can come next", () => {
+    const complete = (...words: string[]) => stand(["__complete", "--", ...words]).stdout.trim().split("\n");
+    // feat/x exists only on origin in web, and not at all in app.
+    git(join(dir, "work", "web"), "switch", "-q", "development");
+    git(join(dir, "work", "web"), "branch", "-qD", "feat/x");
+    assert.ok(complete("switch", client, "web").includes("feat/x"));
+    assert.ok(!complete("switch", client, "app").includes("feat/x"));
+    assert.ok(!complete("switch", client).includes("HEAD"));
+    assert.ok(complete("check", client, "feat/x", "--into").includes("development"));
+
+    const up = complete("up", "-i", client, "--timeout", "30");
+    for (const item of ["api", "both", "api:server", "--build"]) assert.ok(up.includes(item), item);
+    for (const item of ["--timeout", "--interactive", client]) assert.ok(!up.includes(item), item);
+    assert.deepEqual(complete("up", client, "--timeout"), [""]);
+    assert.ok(!complete("switch", client, "--base").includes("feat/x"));
+    assert.deepEqual(complete("down", "--all"), [""]);
   });
 
   test("refuses everything when one repo has uncommitted changes", () => {

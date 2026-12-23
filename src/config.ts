@@ -13,6 +13,8 @@ export type Repo = {
   name: string;
   path: string;
   base: string;
+  /** False leaves this repo out of the warning about repos on different branches. */
+  branchWarning: boolean;
   composeFile?: string;
   services: Map<string, Service>;
   up: string[];
@@ -121,8 +123,10 @@ export function resolveServices(repo: Repo): void {
 
 function readRepo(client: string, root: string, name: string, value: unknown): Repo {
   const where = `clients.${client}.repos.${name}`;
-  const raw = mapping(value, where, ["base", "path", "compose", "services", "up", "migrations", "checks"]);
+  const raw = mapping(value, where, ["base", "branchWarning", "path", "compose", "services", "up", "migrations", "checks"]);
   const base = required(raw.base, `${where}.base`);
+  const branchWarning = raw.branchWarning ?? true;
+  if (typeof branchWarning !== "boolean") throw new UserError(`${where}.branchWarning must be true or false`);
   const path = expand(raw.path === undefined ? name : required(raw.path, `${where}.path`), root);
   let composeFile: string | undefined;
   if (raw.compose !== undefined && raw.compose !== false)
@@ -156,6 +160,7 @@ function readRepo(client: string, root: string, name: string, value: unknown): R
     name,
     path,
     base,
+    branchWarning,
     composeFile,
     services,
     up,
